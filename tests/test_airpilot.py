@@ -339,6 +339,12 @@ def test_tool_registry_custom_json(tmp_path: Path) -> None:
 
 
 def test_native_platform_driver_smoke() -> None:
+    import sys
+
+    import pytest
+
+    if sys.platform not in {"win32", "darwin"}:
+        pytest.skip("Native OS driver targets Windows and macOS")
     driver = create_platform_driver()
     perms = driver.check_permissions()
     assert "platform" in perms
@@ -348,7 +354,7 @@ def test_native_platform_driver_smoke() -> None:
     assert len(monitors) >= 1
 
 
-def test_qt_ui_offscreen_smoke() -> None:
+def test_qt_ui_offscreen_smoke(tmp_path: Path) -> None:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
 
@@ -368,9 +374,9 @@ def test_qt_ui_offscreen_smoke() -> None:
         cfg,
         secrets,
         driver,
-        workflow_dir=Path(os.environ.get("TEMP", ".")) / "airpilot_test_wf",
-        audit_dir=Path(os.environ.get("TEMP", ".")) / "airpilot_test_audit",
-        memory_path=Path(os.environ.get("TEMP", ".")) / "airpilot_test_skills.json",
+        workflow_dir=tmp_path / "wf",
+        audit_dir=tmp_path / "audit",
+        memory_path=tmp_path / "skills.json",
     )
 
     overlay = ScreenOverlay(driver)
@@ -387,6 +393,9 @@ def test_qt_ui_offscreen_smoke() -> None:
     bar.set_voice_level(0.7)
     assert overlay is not None and orb is not None and picker is not None and settings is not None and confirm is not None
     orch.shutdown()
+    for w in (confirm, settings, picker, bar, orb, overlay):
+        w.close()
+        w.deleteLater()
     app.processEvents()
 
 
