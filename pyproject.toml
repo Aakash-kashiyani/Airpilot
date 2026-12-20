@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "airpilot"
+version = "0.2.0"
+description = "Cross-platform real-time voice, live-screen, and hybrid computer-use desktop assistant for Windows and macOS."
+readme = "README.md"
+license = {text = "MIT"}
+keywords = ["ai-agent", "computer-use", "voice-assistant", "desktop-automation", "groq", "ollama", "gemini", "pyside6"]
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.7",
+    "mss>=9.0",
+    "Pillow>=10.0",
+    "numpy>=1.26",
+    "httpx>=0.27",
+    "keyring>=25.0",
+    "pynput>=1.7",
+    "sounddevice>=0.4",
+    "faster-whisper>=1.1",
+    "pyttsx3>=2.90",
+    "websockets>=13.0",
+    "google-genai>=1.0",
+    "openai>=1.60",
+    "anthropic>=0.45",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pyinstaller>=6.10"]
+windows = ["comtypes>=1.4; sys_platform == 'win32'"]
+macos = [
+    "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=10.0; sys_platform == 'darwin'",
+]
+
+[project.scripts]
+airpilot = "airpilot.main:main"
+
+[project.urls]
+Homepage = "https://github.com/Aakash-kashiyani/Airpilot"
+Repository = "https://github.com/Aakash-kashiyani/Airpilot.git"
+Issues = "https://github.com/Aakash-kashiyani/Airpilot/issues"
+Releases = "https://github.com/Aakash-kashiyani/Airpilot/releases"
+
+[tool.setuptools.packages.find]
+include = ["airpilot*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"

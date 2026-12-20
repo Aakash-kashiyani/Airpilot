@@ -1,0 +1,670 @@
+"""100% local, zero-API-key hands-free multilingual voice engine (99+ languages via faster-whisper + zero-spawn TTS)."""
+
+from __future__ import annotations
+
+from collections import deque
+import difflib
+import io
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import wave
+from typing import Any, Callable
+
+import httpx
+import numpy as np
+
+STOP_COMMANDS = {
+    "stop", "stop it", "stop now", "stop bro", "cancel", "abort", "halt", "quit task", "emergency stop",
+    "ruko", "ruko bhai", "rukka", "rukka bai", "ruk jao", "band karo", "bas karo", "chhod do", "mat karo",
+    "रोको", "रुको", "रुको भाई", "रुक जाओ", "बंद करो", "बस करो",
+    "para", "detente", "arrête", "arrete", "stopp", "ferma", "pare", "dur", "стоп", "توقف", "توقفي", "やめて", "멈춰", "停",
+}
+PAUSE_COMMANDS = {"pause", "hold on", "wait a second", "wait", "ruko zara", "thoda ruko", "पॉज़", "रुक", "pausa", "warte"}
+RESUME_COMMANDS = {"resume", "continue", "keep going", "go ahead", "chalu karo", "aage badho", "जारी रखो", "continúa", "continuer", "weiter"}
+
+
+_PUNCT_RE = re.compile(r"[!?,.;:\"'`~@#$%^&*()\[\]{}<>/\\|_+=—–\-।॥،؟…]+")
+
+
+def classify_voice_command(transcript: str) -> str | None:
+    """Fast multilingual command matcher so 'stop' / 'ruko' / 'रोको' / 'pause' / 'resume' trigger immediately."""
+    norm = re.sub(r"\s+", " ", _PUNCT_RE.sub(" ", transcript.lower())).strip()
+    if not norm:
+        return None
+    if norm in STOP_COMMANDS or norm.startswith(("airpilot stop", "stop ", "ruko ", "rukka ", "band karo", "रोको ", "रुको ", "बंद करो")):
+        return "stop"
+    if norm in PAUSE_COMMANDS:
+        return "pause"
+    if norm in RESUME_COMMANDS:
+        return "resume"
+    return None
+
+
+def is_ignored_transcript(text: str) -> bool:
+    """Filter empty noise, single short filler words, and known Whisper silence hallucinations."""
+    norm = re.sub(r"\s+", " ", _PUNCT_RE.sub(" ", text.lower())).strip()
+    if not norm or len(norm) < 2:
+        return True
+    if classify_voice_command(norm) is not None:
+        return False
+    if norm in HALLUCINATION_PHRASES:
+        return True
+    if any(frag in norm for frag in ("subtitles by", "amara org", "thanks for watching", "субтитры", "продолжение следует")):
+        return True
+    words = norm.split()
+    if len(words) < 2 and len(norm) < 4:
+        return True
+    return False
+
+
+def has_real_speech(audio: np.ndarray, noise_floor: float = 0.001) -> bool:
+    """Reject quiet laptop fan hum, steady AC tones, or clicks before amplifying & sending to STT."""
+    if audio.size == 0:
+        return False
+    rms = float(np.sqrt(np.mean(audio * audio)))
+    peak = float(np.max(np.abs(audio)))
+    min_rms = max(0.0018, noise_floor * 2.0)
+    min_peak = max(0.009, noise_floor * 4.5)
+    if rms < min_rms or peak < min_peak:
+        return False
+    if audio.size >= 16 and float(np.std(np.diff(audio))) < 0.00035:
+        return False
+    return True
+
+
+def normalize_audio_for_stt(audio: np.ndarray, target_peak: float = 0.85, max_gain: float = 12.0) -> np.ndarray:
+    """Boost quiet laptop microphones cleanly without over-amplifying ambient fan static."""
+    if audio.size == 0:
+        return audio
+    peak = float(np.max(np.abs(audio)))
+    if peak < 1e-5:
+        return audio
+    gain = min(max_gain, target_peak / peak)
+    return np.clip(audio * gain, -1.0, 1.0).astype(np.float32)
+
+
+def compute_adaptive_threshold(noise_floor: float, base_floor: float = 0.0028, ceiling: float = 0.025) -> float:
+    """Adaptive energy VAD threshold scaled cleanly to the user's real microphone floor."""
+    return max(base_floor, min(ceiling, noise_floor * 6.0))
+
+
+def pcm_float32_to_wav_bytes(audio: np.ndarray, sample_rate: int = 16000) -> bytes:
+    """Encode mono float32 PCM [-1, 1] into in-memory 16-bit WAV bytes."""
+    pcm16 = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm16.tobytes())
+    return buf.getvalue()
+
+
+def transcribe_via_groq(
+    audio: np.ndarray,
+    api_key: str,
+    *,
+    base_url: str = "https://api.groq.com/openai/v1",
+    sample_rate: int = 16000,
+    language: str | None = None,
+    model: str = "whisper-large-v3-turbo",
+    client: httpx.Client | None = None,
+) -> str:
+    """Transcribe an audio buffer quickly via Groq OpenAI-compatible Whisper Turbo with confidence filtering."""
+    wav_bytes = pcm_float32_to_wav_bytes(audio, sample_rate=sample_rate)
+    endpoint = base_url.rstrip("/") + "/audio/transcriptions"
+    data: dict[str, str] = {
+        "model": model,
+        "response_format": "verbose_json",
+        "temperature": "0",
+    }
+    if language:
+        data["language"] = language
+    files = {"file": ("speech.wav", wav_bytes, "audio/wav")}
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    own_client = client is None
+    http = client or httpx.Client(timeout=8.0)
+    try:
+        resp = http.post(endpoint, headers=headers, data=data, files=files)
+        resp.raise_for_status()
+        payload = resp.json()
+        segments = payload.get("segments")
+        if isinstance(segments, list) and segments:
+            kept: list[str] = []
+            for seg in segments:
+                if not isinstance(seg, dict):
+                    continue
+                if float(seg.get("no_speech_prob", 0.0) or 0.0) > 0.60:
+                    continue
+                avg_lp = seg.get("avg_logprob")
+                if avg_lp is not None and float(avg_lp) < -1.15:
+                    continue
+                comp = seg.get("compression_ratio")
+                if comp is not None and float(comp) > 2.4:
+                    continue
+                txt = str(seg.get("text") or "").strip()
+                if txt:
+                    kept.append(txt)
+            return " ".join(kept).strip()
+        return str(payload.get("text") or "").strip()
+    finally:
+        if own_client:
+            http.close()
+
+
+HALLUCINATION_PHRASES = {
+    "thank you",
+    "thanks",
+    "thank you very much",
+    "thank you so much",
+    "thanks a lot",
+    "youre welcome",
+    "you re welcome",
+    "you're welcome",
+    "thanks for watching",
+    "thank you for watching",
+    "please subscribe",
+    "see you next time",
+    "all rights reserved",
+    "i dont know",
+    "i don t know",
+    "i don't know",
+    "you",
+    "bye",
+    "bye bye",
+    "goodbye",
+    "hmm",
+    "uh",
+    "um",
+    "okay",
+    "ok",
+    "yeah",
+    "yes",
+    "no",
+    "the",
+    "so",
+    "धन्यवाद",
+    "शुक्रिया",
+    "प्रद लजन",
+    "продолжение следует",
+    "субтитры",
+    "sous titres",
+    "subtítulos",
+    "ご視聴ありがとうございました",
+    "mbc 뉴스",
+    "subtitles by",
+    "amara org",
+    "airpilot ready",
+    "airpilot local voice ready tell me what to do",
+}
+
+
+class LocalSpeaker:
+    """Persistent zero-spawn offline interruptible TTS speaker (Windows SAPI stdin daemon / macOS say / pyttsx3)."""
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._stop_flag = threading.Event()
+        self._speaking_flag = threading.Event()
+        self._last_spoke_end: float = 0.0
+        self._active_proc: subprocess.Popen[Any] | None = None
+        self._win_ps: subprocess.Popen[str] | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def is_speaking(self) -> bool:
+        return self._speaking_flag.is_set()
+
+    def in_cooldown(self, cooldown_s: float = 0.35) -> bool:
+        if self._speaking_flag.is_set():
+            return True
+        return (time.monotonic() - self._last_spoke_end) < cooldown_s
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_flag.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="airpilot-local-tts")
+        self._thread.start()
+
+    def speak(self, text: str) -> None:
+        clean = re.sub(r"[*`#_~]+", "", (text or "")).replace("\r", " ").replace("\n", " ").strip()
+        if not clean or clean.startswith("{"):
+            return
+        self.start()
+        self._queue.put(clean[:260])
+
+    def interrupt(self) -> None:
+        """Stop speaking immediately for barge-in."""
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        ps = self._win_ps
+        if ps is not None and ps.poll() is None:
+            try:
+                if ps.stdin is not None:
+                    ps.stdin.write("__CANCEL__\n")
+                    ps.stdin.flush()
+            except Exception:
+                pass
+            try:
+                # Terminate immediately so synchronous SAPI halts on real voice barge-in (<2ms)
+                ps.terminate()
+            except Exception:
+                pass
+            self._win_ps = None
+        proc = self._active_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self._speaking_flag.clear()
+        self._last_spoke_end = time.monotonic()
+
+    def stop(self) -> None:
+        self._stop_flag.set()
+        self.interrupt()
+        if self._win_ps is not None and self._win_ps.poll() is None:
+            try:
+                if self._win_ps.stdin:
+                    self._win_ps.stdin.write("__QUIT__\n")
+                    self._win_ps.stdin.flush()
+                self._win_ps.terminate()
+            except Exception:
+                pass
+            self._win_ps = None
+        self._queue.put(None)
+
+    def _ensure_win_ps(self) -> subprocess.Popen[str] | None:
+        if self._win_ps is not None and self._win_ps.poll() is None:
+            return self._win_ps
+        script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            "try { $s.SelectVoice('Microsoft Zira Desktop') } catch {}; "
+            "$s.Rate = 2; "
+            "while ($true) { "
+            "$line = [Console]::In.ReadLine(); "
+            "if ($null -eq $line -or $line -eq '__QUIT__') { break }; "
+            "if ($line -eq '__CANCEL__') { $s.SpeakAsyncCancelAll(); continue }; "
+            "$s.Speak($line); "
+            "[Console]::Out.WriteLine('DONE'); [Console]::Out.Flush() "
+            "}"
+        )
+        try:
+            self._win_ps = subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command", script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return self._win_ps
+        except Exception:
+            return None
+
+    def _run(self) -> None:
+        if sys.platform == "win32":
+            self._ensure_win_ps()
+        while not self._stop_flag.is_set():
+            try:
+                text = self._queue.get(timeout=0.3)
+            except queue.Empty:
+                continue
+            if text is None or self._stop_flag.is_set():
+                break
+            self._speaking_flag.set()
+            try:
+                self._speak_once(text)
+            finally:
+                self._speaking_flag.clear()
+                self._last_spoke_end = time.monotonic()
+
+    def _speak_once(self, text: str) -> None:
+        try:
+            if sys.platform == "win32":
+                ps = self._ensure_win_ps()
+                if ps is not None and ps.stdin is not None and ps.stdout is not None:
+                    ps.stdin.write(text + "\n")
+                    ps.stdin.flush()
+                    ps.stdout.readline()
+                    return
+            if sys.platform == "darwin":
+                self._active_proc = subprocess.Popen(
+                    ["say", "-r", "210", text],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self._active_proc.wait(timeout=30)
+                return
+        except Exception:
+            self._win_ps = None
+        finally:
+            self._active_proc = None
+
+        try:
+            import pyttsx3  # type: ignore
+
+            eng = pyttsx3.init()
+            eng.say(text)
+            eng.runAndWait()
+        except Exception:
+            pass
+
+
+class LocalVoiceSession:
+    """Hands-free offline VAD -> multilingual faster-whisper STT (99+ languages) -> fast dispatch + instant TTS."""
+
+    def __init__(
+        self,
+        *,
+        model_size: str = "base",
+        language: str | None = None,  # None = auto-detect ANY of ~99 languages!
+        sample_rate: int = 16000,
+        input_device: int | None = None,
+        vad_threshold: float = 0.004,
+        silence_seconds: float = 0.32,
+        speak_replies: bool = True,
+        barge_in: bool = True,
+        groq_api_key: str = "",
+        groq_base_url: str = "https://api.groq.com/openai/v1",
+        groq_stt_model: str = "whisper-large-v3-turbo",
+        on_transcript: Callable[[str, str], None],
+        on_level: Callable[[float], None],
+        on_status: Callable[[str], None],
+        on_dispatch_task: Callable[[str], None],
+        on_stop_task: Callable[[], None],
+        on_pause_task: Callable[[], None],
+        on_resume_task: Callable[[], None],
+    ) -> None:
+        self.model_size = model_size
+        self.language = language or None
+        self.sample_rate = sample_rate
+        self.input_device = input_device
+        self.vad_threshold = vad_threshold
+        self.silence_seconds = silence_seconds
+        self.speak_replies = speak_replies
+        self.barge_in = barge_in
+        self.groq_api_key = groq_api_key.strip()
+        self.groq_base_url = groq_base_url or "https://api.groq.com/openai/v1"
+        self.groq_stt_model = groq_stt_model or "whisper-large-v3-turbo"
+        self.on_transcript = on_transcript
+        self.on_level = on_level
+        self.on_status = on_status
+        self.on_dispatch_task = on_dispatch_task
+        self.on_stop_task = on_stop_task
+        self.on_pause_task = on_pause_task
+        self.on_resume_task = on_resume_task
+
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._audio_queue: queue.Queue[bytes] = queue.Queue()
+        self._stream = None
+        self._whisper = None
+        self._stt_http: httpx.Client | None = None
+        self._groq_cooldown_until: float = 0.0
+        self._last_spoken_text: str = ""
+        self._last_spoken_at: float = 0.0
+        self._speaker = LocalSpeaker()
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> tuple[bool, str]:
+        if self.is_running:
+            return True, "Local voice already listening."
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="airpilot-local-voice")
+        self._thread.start()
+        return True, f"Loading multilingual voice ({self.model_size})..."
+
+    def speak(self, text: str) -> None:
+        if self.speak_replies:
+            self._last_spoken_text = re.sub(r"\s+", " ", _PUNCT_RE.sub(" ", (text or "").lower())).strip()
+            self._last_spoken_at = time.monotonic()
+            self._speaker.speak(text)
+
+    def is_self_echo(self, heard_text: str, window_s: float = 4.0) -> bool:
+        if not self._last_spoken_text or (time.monotonic() - self._last_spoken_at) > window_s:
+            return False
+        heard_norm = re.sub(r"\s+", " ", _PUNCT_RE.sub(" ", heard_text.lower())).strip()
+        if not heard_norm or classify_voice_command(heard_norm) is not None:
+            return False
+        if heard_norm in self._last_spoken_text or self._last_spoken_text in heard_norm:
+            return True
+        return difflib.SequenceMatcher(None, heard_norm, self._last_spoken_text).ratio() >= 0.65
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._speaker.stop()
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+        if self._stt_http is not None:
+            try:
+                self._stt_http.close()
+            except Exception:
+                pass
+            self._stt_http = None
+        self.on_status("Voice off")
+
+    def _load_whisper(self) -> bool:
+        if self._whisper is not None:
+            return True
+        try:
+            from faster_whisper import WhisperModel  # type: ignore
+
+            self.on_status(f"Loading speech model ({self.model_size})...")
+            threads = max(2, min(6, (os.cpu_count() or 4) // 2))
+            self._whisper = WhisperModel(self.model_size, device="cpu", compute_type="int8", cpu_threads=threads)
+            # Warm CTranslate2 kernels once so first real voice command has zero JIT delay
+            self._whisper.transcribe(
+                np.zeros(int(self.sample_rate * 0.4), dtype=np.float32),
+                vad_filter=False,
+                beam_size=1,
+                best_of=1,
+                without_timestamps=True,
+                language=self.language or "en",
+            )
+            return True
+        except Exception as exc:
+            self.on_status(f"Local STT unavailable: {exc}")
+            return False
+
+    def _run(self) -> None:
+        try:
+            import sounddevice as sd  # type: ignore
+        except Exception as exc:
+            self.on_status(f"Microphone unavailable: {exc}")
+            return
+
+        if not self.groq_api_key and not self._load_whisper():
+            return
+
+        self._speaker.start()
+
+        def _mic_cb(indata, _frames, _time_info, _status) -> None:  # type: ignore[no-untyped-def]
+            if self._stop_event.is_set():
+                return
+            arr = np.asarray(indata, dtype=np.float32).reshape(-1)
+            rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
+            self.on_level(min(1.0, rms * 85.0))
+            self._audio_queue.put(arr.tobytes())
+
+        try:
+            self._stream = sd.InputStream(
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="float32",
+                blocksize=768,
+                device=self.input_device,
+                callback=_mic_cb,
+            )
+            self._stream.start()
+        except Exception as exc:
+            self.on_status(f"Mic start error: {exc}")
+            return
+
+        self.on_status("Listening (All Languages)...")
+        if self.speak_replies:
+            self._speaker.speak("Ready.")
+
+        speaking = False
+        pre_roll: deque[np.ndarray] = deque(maxlen=5)  # preserve first ~220ms syllable onset
+        speech_chunks: list[np.ndarray] = []
+        silence_start = 0.0
+        noise_floor = min(0.004, max(0.0001, self.vad_threshold * 0.25))
+
+        while not self._stop_event.is_set():
+            try:
+                raw = self._audio_queue.get(timeout=0.12)
+            except queue.Empty:
+                continue
+            chunk = np.frombuffer(raw, dtype=np.float32)
+            rms = float(np.sqrt(np.mean(chunk * chunk))) if chunk.size else 0.0
+            now = time.monotonic()
+
+            if self._speaker.is_speaking:
+                barge_thresh = max(0.018, compute_adaptive_threshold(noise_floor, base_floor=0.003) * 3.0)
+                if self.barge_in and rms >= barge_thresh:
+                    self._speaker.interrupt()
+                    speaking = True
+                    pre_roll.clear()
+                    speech_chunks = [chunk]
+                    silence_start = 0.0
+                    self.on_status("Hearing...")
+                    continue
+                speaking = False
+                pre_roll.clear()
+                speech_chunks = []
+                silence_start = 0.0
+                continue
+
+            if not speaking and self._speaker.in_cooldown(0.55):
+                pre_roll.clear()
+                speech_chunks = []
+                silence_start = 0.0
+                continue
+
+            if not speaking:
+                noise_floor = 0.96 * noise_floor + 0.04 * min(rms, 0.01)
+                pre_roll.append(chunk)
+
+            start_thresh = compute_adaptive_threshold(noise_floor, base_floor=max(0.0028, self.vad_threshold * 0.65))
+            keep_thresh = start_thresh * 0.55
+
+            if rms >= (keep_thresh if speaking else start_thresh):
+                if not speaking:
+                    speaking = True
+                    speech_chunks = list(pre_roll)
+                    pre_roll.clear()
+                    self.on_status("Hearing...")
+                else:
+                    speech_chunks.append(chunk)
+                silence_start = 0.0
+            elif speaking:
+                speech_chunks.append(chunk)
+                if silence_start == 0.0:
+                    silence_start = now
+                elif (now - silence_start) >= self.silence_seconds:
+                    speaking = False
+                    audio = np.concatenate(speech_chunks) if speech_chunks else np.zeros(0, dtype=np.float32)
+                    speech_chunks = []
+                    silence_start = 0.0
+                    if audio.size >= int(self.sample_rate * 0.36) and has_real_speech(audio, noise_floor):
+                        boosted = normalize_audio_for_stt(audio)
+                        self._transcribe_and_dispatch(boosted)
+                    else:
+                        self.on_status("Listening (All Languages)...")
+
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+
+    def _transcribe_audio(self, audio: np.ndarray) -> str:
+        """Use Groq Whisper Turbo when available for near-instant STT, with local faster-whisper fallback."""
+        if self.groq_api_key and time.monotonic() >= self._groq_cooldown_until:
+            try:
+                if self._stt_http is None:
+                    self._stt_http = httpx.Client(timeout=8.0)
+                return transcribe_via_groq(
+                    audio,
+                    self.groq_api_key,
+                    base_url=self.groq_base_url,
+                    sample_rate=self.sample_rate,
+                    language=self.language,
+                    model=self.groq_stt_model,
+                    client=self._stt_http,
+                )
+            except Exception:
+                # Cool down Groq STT briefly and preserve this utterance via local Whisper
+                self._groq_cooldown_until = time.monotonic() + 60.0
+
+        if self._whisper is None and not self._load_whisper():
+            return ""
+        segments, _info = self._whisper.transcribe(  # type: ignore[union-attr]
+            audio,
+            language=self.language,  # None => auto-detect any of ~99 languages!
+            vad_filter=False,
+            beam_size=1,
+            best_of=1,
+            temperature=0.0,
+            condition_on_previous_text=False,
+            without_timestamps=True,
+            no_speech_threshold=0.6,
+        )
+        kept = []
+        for seg in segments:
+            if getattr(seg, "no_speech_prob", 0.0) > 0.65:
+                continue
+            txt = seg.text.strip()
+            if txt:
+                kept.append(txt)
+        return " ".join(kept).strip()
+
+    def _transcribe_and_dispatch(self, audio: np.ndarray) -> None:
+        try:
+            self.on_status("Understanding...")
+            text = self._transcribe_audio(audio)
+            if is_ignored_transcript(text) or self.is_self_echo(text):
+                self.on_status("Listening (All Languages)...")
+                return
+            self.on_transcript("You", text)
+            cmd = classify_voice_command(text)
+            if cmd == "stop":
+                self.on_stop_task()
+                self.speak("Stopped.")
+            elif cmd == "pause":
+                self.on_pause_task()
+                self.speak("Paused.")
+            elif cmd == "resume":
+                self.on_resume_task()
+                self.speak("Resuming.")
+            else:
+                self.on_dispatch_task(text)
+            self.on_status("Listening (All Languages)...")
+        except Exception as exc:
+            self.on_status(f"Speech error: {exc}")

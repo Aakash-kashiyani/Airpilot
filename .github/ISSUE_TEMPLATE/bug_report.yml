@@ -1,0 +1,31 @@
+name: Bug Report
+description: Report a bug, wrong action, or crash in AirPilot
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Tell us what you said/typed and what AirPilot did instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 / 10
+        - macOS (Apple Silicon / Intel)
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: AI Provider Used
+      placeholder: e.g. Groq qwen/qwen3.8-27b, Ollama, Gemini, OpenAI, Claude
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Audit Log Lines (Optional)
+      description: Check ~/.airpilot/audit/ (remove any private text before pasting).

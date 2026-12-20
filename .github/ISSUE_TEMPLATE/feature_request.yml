@@ -1,0 +1,12 @@
+name: Feature / Language Request
+description: Request a new workflow, provider, or language improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: feature
+    attributes:
+      label: Describe what you want AirPilot to do
+      placeholder: Examples of commands or apps you want supported...
+    validations:
+      required: true
