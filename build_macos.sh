@@ -10,10 +10,15 @@ pyinstaller \
   --windowed \
   --name "AirPilot" \
   --osx-bundle-identifier "com.airpilot.desktop" \
+  --add-data "assets:assets" \
   --collect-submodules airpilot \
   --collect-submodules pynput \
   --collect-data faster_whisper \
   --hidden-import keyring.backends.macOS \
+  --hidden-import sounddevice \
+  --hidden-import google.genai \
+  --hidden-import openai \
+  --hidden-import anthropic \
   airpilot/main.py
 
 PLIST="dist/AirPilot.app/Contents/Info.plist"
