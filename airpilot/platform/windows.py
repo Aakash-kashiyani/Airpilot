@@ -321,25 +321,33 @@ class WindowsDriver(PlatformDriver):
         duration_s: float = 0.0,
         on_step=None,
     ) -> None:
-        """Smoothly glide the real Windows cursor at ~120 Hz using quintic smootherstep motion."""
+        """Smoothly glide the real Windows cursor at ~120 Hz along a gentle human quadratic arc."""
         sx, sy = self.get_cursor_pos()
-        dist = ((x - sx) ** 2 + (y - sy) ** 2) ** 0.5
+        dx = x - sx
+        dy = y - sy
+        dist = (dx * dx + dy * dy) ** 0.5
         if dist < 6:
             self.move_to(x, y)
             if on_step:
                 on_step(x, y)
             return
-        # Distance-scaled natural duration (agile 110ms for short hops, silky 280ms across screen)
-        eff_dur = duration_s if duration_s > 0 else max(0.11, min(0.28, 0.09 + dist / 4500.0))
-        steps = max(14, min(40, int(round(eff_dur * 120))))
+        # Distance-scaled natural Skydive duration (smoothly visible, zero robotic snap)
+        eff_dur = duration_s if duration_s > 0 else max(0.22, min(0.46, 0.16 + dist / 3600.0))
+        steps = max(20, min(58, int(round(eff_dur * 120))))
+        # Subtle perpendicular Bézier curve (<= 16 px) for organic human hand trajectory
+        arc_mag = min(16.0, dist * 0.032) if dist > 100 else 0.0
+        nx, ny = (-dy / dist, dx / dist) if dist > 0 else (0.0, 0.0)
+        cx = sx + dx * 0.5 + nx * arc_mag
+        cy = sy + dy * 0.5 + ny * arc_mag
         t_start = time.perf_counter()
         step_dt = eff_dur / steps
         for i in range(1, steps + 1):
             t = i / steps
             # Quintic smootherstep: zero velocity & zero acceleration at endpoints
-            ease = t * t * t * (t * (6.0 * t - 15.0) + 10.0)
-            ix = int(round(sx + (x - sx) * ease))
-            iy = int(round(sy + (y - sy) * ease))
+            u = t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+            omu = 1.0 - u
+            ix = int(round(omu * omu * sx + 2.0 * omu * u * cx + u * u * x))
+            iy = int(round(omu * omu * sy + 2.0 * omu * u * cy + u * u * y))
             self.move_to(ix, iy)
             if on_step:
                 on_step(ix, iy)
@@ -401,7 +409,7 @@ class WindowsDriver(PlatformDriver):
         if dx:
             self._send(self._mouse_event(MOUSEEVENTF_HWHEEL, data=int(dx * 120)))
 
-    def type_text(self, text: str, mode: str = "auto") -> None:
+    def type_text(self, text: str, mode: str = "auto", char_delay_s: float = 0.0) -> None:
         if not text:
             return
         if mode == "clipboard" or (mode == "auto" and len(text) > 160 and "\n" in text):
@@ -413,14 +421,14 @@ class WindowsDriver(PlatformDriver):
                 self.set_clipboard(prev)
                 return
 
-        human_pace = mode == "auto" and len(text) <= 120
+        pace = char_delay_s if char_delay_s > 0 else (0.022 if (mode == "auto" and len(text) <= 120) else 0.0)
         events: list[_INPUT] = []
         for ch in text:
             if ch == "\r":
                 continue
             if ch == "\n":
                 self._send(self._key_event(vk=0x0D, flags=0), self._key_event(vk=0x0D, flags=KEYEVENTF_KEYUP))
-                time.sleep(0.03)
+                time.sleep(0.035)
                 continue
             # Encode surrogate pairs properly for non-BMP characters (e.g. emoji)
             encoded = ch.encode("utf-16-le")
@@ -429,9 +437,9 @@ class WindowsDriver(PlatformDriver):
                 code_unit = int.from_bytes(encoded[i : i + 2], "little")
                 char_events.append(self._key_event(vk=0, scan=code_unit, flags=KEYEVENTF_UNICODE))
                 char_events.append(self._key_event(vk=0, scan=code_unit, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
-            if human_pace:
+            if pace > 0:
                 self._send(*char_events)
-                time.sleep(0.006)
+                time.sleep(pace * (1.8 if ch in " ,.;:!?" else 1.0))
             else:
                 events.extend(char_events)
                 if len(events) >= 64:

@@ -6,7 +6,7 @@ import math
 import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtWidgets import QApplication, QWidget
 
 from airpilot.core.models import AgentState, OverlayItem
@@ -205,14 +205,27 @@ class ScreenOverlay(QWidget):
 
             elif item.kind == "cursor" and item.x is not None and item.y is not None:
                 pt = self._cursor_pos if self._cursor_pos is not None else self._to_local(item.x, item.y)
-                # Subtle glowing ring around the real Windows pointer + tiny 'AirPilot' badge (no duplicate arrow!)
-                halo = QColor(color)
-                halo.setAlpha(int(48 * fade))
-                painter.setBrush(halo)
-                painter.setPen(QPen(QColor(color), 1.6))
-                painter.drawEllipse(pt, 12, 12)
+                # Skydive-style luminous dual-ring halo around the real pointer tip + clean label chip
+                aura_r = 26.0
+                grad = QRadialGradient(pt, aura_r)
+                c_in = QColor(color)
+                c_in.setAlpha(int(120 * fade))
+                c_out = QColor(color)
+                c_out.setAlpha(0)
+                grad.setColorAt(0.0, c_in)
+                grad.setColorAt(1.0, c_out)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(grad)
+                painter.drawEllipse(pt, aura_r, aura_r)
+
+                ring_col = QColor(color)
+                ring_col.setAlpha(int(235 * fade))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(ring_col, 2.2))
+                painter.drawEllipse(pt, 14.0, 14.0)
+
                 tag = item.label or "AirPilot"
-                self._draw_chip(painter, pt.x() + 18, pt.y() + 14, tag, color, fade)
+                self._draw_chip(painter, pt.x() + 20, pt.y() + 16, tag, color, fade)
 
     def _draw_chip(self, painter: QPainter, x: float, y: float, text: str, accent: QColor, fade: float) -> None:
         font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)

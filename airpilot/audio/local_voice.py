@@ -35,6 +35,33 @@ RESUME_COMMANDS = {"resume", "continue", "keep going", "go ahead", "chalu karo",
 _PUNCT_RE = re.compile(r"[!?,.;:\"'`~@#$%^&*()\[\]{}<>/\\|_+=—–\-।॥،؟…]+")
 
 
+_INCOMPLETE_ENDINGS = {
+    "about", "the", "a", "an", "for", "of", "in", "on", "to", "with", "and", "or", "my", "your",
+    "search", "find", "open", "launch", "click", "type", "write", "go", "switch", "turn", "show",
+}
+
+
+def is_incomplete_fragment(text: str) -> bool:
+    """Detect mid-sentence pauses like 'Search about' or 'Search about the' so we merge instead of firing early."""
+    norm = re.sub(r"\s+", " ", _PUNCT_RE.sub(" ", (text or "").lower())).strip()
+    if not norm:
+        return False
+    words = norm.split()
+    if len(words) <= 6 and words[-1] in _INCOMPLETE_ENDINGS:
+        return True
+    return False
+
+
+def _is_let_me_finish(text: str) -> bool:
+    norm = re.sub(r"\s+", " ", _PUNCT_RE.sub(" ", (text or "").lower())).strip()
+    return any(p in norm for p in ("let me complete", "let me finish", "wait i am talking", "im still talking", "i m still talking"))
+
+
+def _merge_speech_fragments(prev: str, cur: str) -> str:
+    p = re.sub(r"[.…,]+$", "", prev.strip()).strip()
+    return f"{p} {cur.strip()}".strip() if p else cur.strip()
+
+
 def classify_voice_command(transcript: str) -> str | None:
     """Fast multilingual command matcher so 'stop' / 'ruko' / 'रोको' / 'pause' / 'resume' trigger immediately."""
     norm = re.sub(r"\s+", " ", _PUNCT_RE.sub(" ", transcript.lower())).strip()
@@ -452,6 +479,8 @@ class LocalVoiceSession:
         self._speaker_mon = SpeakerOutputMonitor(active_threshold=0.015, hold_seconds=1.1)
         self._manual_listen_until: float = 0.0
         self._last_media_hint_at: float = 0.0
+        self._pending_fragment: str = ""
+        self._pending_fragment_at: float = 0.0
         self._voice_log_path = APP_DIR / "voice.log"
 
     def _log_voice(self, tag: str, detail: str = "") -> None:
@@ -800,6 +829,28 @@ class LocalVoiceSession:
                     self._last_media_hint_at = now
                     self.on_transcript("AirPilot", "Media playing — say 'AirPilot ...' or press Ctrl+Shift+V")
                 self.on_status("Listening (Media-Guard)...")
+                return
+
+            if _is_let_me_finish(text):
+                self._pending_fragment = ""
+                self._pending_fragment_at = 0.0
+                self._log_voice("WAIT_USER", f"text={text!r}")
+                self.on_status("Go ahead — listening...")
+                return
+
+            now_m = time.monotonic()
+            if self._pending_fragment and (now_m - self._pending_fragment_at) <= 4.0:
+                merged = _merge_speech_fragments(self._pending_fragment, text)
+                self._pending_fragment = ""
+                self._pending_fragment_at = 0.0
+                self._log_voice("MERGED", f"text={merged!r}")
+                text = merged
+            elif is_incomplete_fragment(text) and classify_voice_command(text) is None:
+                self._pending_fragment = text
+                self._pending_fragment_at = now_m
+                self._log_voice("HOLD_FRAGMENT", f"text={text!r}")
+                self.on_transcript("Listening...", f"{text} ...")
+                self.on_status("Go on...")
                 return
 
             self._log_voice("DISPATCH", f"media={media_active} woke={woke} manual={manual_active} text={text!r}")

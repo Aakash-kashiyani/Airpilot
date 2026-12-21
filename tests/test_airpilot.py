@@ -1236,6 +1236,83 @@ def test_silero_vad_media_guard_groq_tpm_and_alttab_breaker(tmp_path: Path) -> N
     assert st == "ok" and "dy=-5" in note
 
 
+def test_fragment_merging_search_correction_and_duplicate_type_breaker(tmp_path: Path) -> None:
+    import numpy as np
+
+    from airpilot.audio.local_voice import LocalVoiceSession, is_incomplete_fragment
+    from airpilot.core.reflex import match_fast_reflex
+
+    # Incomplete fragments must be held, NOT searched on Google!
+    assert is_incomplete_fragment("Search about.")
+    assert is_incomplete_fragment("Search about the")
+    assert not is_incomplete_fragment("3D printers under 50,000.")
+    assert match_fast_reflex("Search about.") is None
+    assert match_fast_reflex("Search about the") is None
+
+    # Natural correction prefix 'I said search about ...' fires cleanly
+    r = match_fast_reflex("I said search about 3D printers under 50,000.")
+    assert r is not None and r.action == ActionType.OPEN_APP and "3D+printers+under+50%2C000" in r.text
+
+    # LocalVoiceSession merges 'Search about the' + '3D printers under 50,000.' into one dispatch
+    dispatched: list[str] = []
+    sess = LocalVoiceSession(
+        speak_replies=False,
+        on_transcript=lambda *_: None,
+        on_level=lambda *_: None,
+        on_status=lambda *_: None,
+        on_dispatch_task=dispatched.append,
+        on_stop_task=lambda: None,
+        on_pause_task=lambda: None,
+        on_resume_task=lambda: None,
+    )
+    utt = iter(["Search about the", "3D printers under 50,000."])
+    sess._transcribe_audio = lambda _a: next(utt)  # type: ignore[method-assign]
+    dummy = np.zeros(16000, dtype=np.float32)
+    sess._transcribe_and_dispatch(dummy, media_active=False)
+    assert dispatched == []
+    sess._transcribe_and_dispatch(dummy, media_active=False)
+    assert dispatched == ["Search about the 3D printers under 50,000."]
+    sess.stop()
+
+    # Duplicate TYPE loop breaker prevents typing 25x — presses Enter once on search goal and finishes!
+    driver = FakeDriver()
+    orch = Orchestrator(
+        AirPilotConfig(active_provider="demo", step_delay_ms=10),
+        SecretStore(use_keyring=False),
+        driver,
+        workflow_dir=tmp_path / "wf",
+        audit_dir=tmp_path / "audit",
+        memory_path=tmp_path / "skills.json",
+    )
+    orch.router.providers["demo"] = ScriptedProvider([
+        AgentAction(action=ActionType.TYPE, text="3D printers under 50000"),
+        AgentAction(action=ActionType.TYPE, text="3D printers under 50,000"),
+        AgentAction(action=ActionType.TYPE, text="3D printers under 50000"),
+    ])
+    orch._run_task_loop("find 3D printers under 50000")
+    typed_evs = [ev for ev in driver.events if ev[0] == "type"]
+    enter_evs = [ev for ev in driver.events if ev == ("key", "enter")]
+    assert len(typed_evs) == 1
+    assert len(enter_evs) == 1
+
+    # In-browser Chrome search runs Ctrl+L -> type -> Enter inside active tab!
+    driver2 = FakeDriver()
+    driver2.get_active_window = lambda: ("chrome.exe", "New Tab - Google Chrome", Rect(0, 0, 1920, 1080))  # type: ignore[method-assign]
+    orch2 = Orchestrator(
+        AirPilotConfig(active_provider="demo", step_delay_ms=10),
+        SecretStore(use_keyring=False),
+        driver2,
+        workflow_dir=tmp_path / "wf2",
+        audit_dir=tmp_path / "audit2",
+        memory_path=tmp_path / "skills2.json",
+    )
+    orch2._run_task_loop("I said search about 3D printers under 50,000.")
+    assert ("hotkey", ("ctrl", "l")) in driver2.events
+    assert ("type", "3D printers under 50,000") in driver2.events
+    assert ("key", "enter") in driver2.events
+
+
+
 
 
 

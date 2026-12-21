@@ -123,6 +123,7 @@ def build_compact_vision_prompt(
         '- Question / screen summary / casual chat / finished: {"action":"done","text":"short answer"}\n'
         "If the user asks a question (can you hear me, what is on screen) or is just chatting, "
         'ALWAYS use {"action":"done","text":"..."} with NO click and NO alt+tab.\n'
+        "If RECENT already shows you typed the text, do NOT type it again — press key 'enter' or return action='done'.\n"
         f"{ui_block}"
     )
 

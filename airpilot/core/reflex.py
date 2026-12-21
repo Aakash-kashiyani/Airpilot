@@ -130,9 +130,29 @@ def _strip_conversational_fillers(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+_LEADING_CORRECTIONS_RE = re.compile(
+    r"^(?:(?:no[\s,]+)?i\s+(?:said|mean|meant)|actually|okay|ok|alright|so|now|please|can\s+you|could\s+you|go\s+ahead\s+and)\s+",
+    flags=re.IGNORECASE,
+)
+
+_DANGLING_SEARCH_TOKENS = {
+    "about", "the", "a", "an", "for", "of", "in", "on", "to", "with", "at", "by", "from", "my", "this", "that", "something", "me", "it",
+}
+
+
+def _strip_leading_corrections(text: str) -> str:
+    cur = text.strip()
+    for _ in range(3):
+        nxt = _LEADING_CORRECTIONS_RE.sub("", cur).strip()
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 def match_fast_reflex_chain(goal: str) -> list[AgentAction] | None:
     """Match single or compound unambiguous voice commands ('open notepad and type hello') in <5ms."""
-    raw = _normalize_multilingual(goal.strip())
+    raw = _strip_leading_corrections(_normalize_multilingual(goal.strip()))
     if not raw:
         return None
 
@@ -243,7 +263,7 @@ def match_fast_reflex_chain(goal: str) -> list[AgentAction] | None:
 
 def match_fast_reflex(goal: str) -> AgentAction | None:
     """Understand natural conversational speech across languages and execute obvious desktop actions in <5ms."""
-    raw = _normalize_multilingual(goal.strip())
+    raw = _strip_leading_corrections(_normalize_multilingual(goal.strip()))
     # Strip punctuation & trailing sentence periods (preserving '.' inside URL domains and Unicode vowel matras)
     text = re.sub(r"\.(?=\s|$)", "", re.sub(r"[!?,;:\"'`~@#$%^&*()\[\]{}<>/\\|_+=—–\-।॥،؟…]+", " ", raw.lower())).strip()
     text = re.sub(r"\s+", " ", text)
@@ -263,21 +283,24 @@ def match_fast_reflex(goal: str) -> AgentAction | None:
             model="local-reflex",
         )
 
-    # Unambiguous web search ("search <q> on google/youtube", "google <q>")
-    ys = re.match(r"^(?:please |can you )?(?:search|find|play)\s+(.+?)\s+(?:on|in)\s+youtube$", raw, flags=re.IGNORECASE)
+    # Unambiguous web search ("search about <q>", "search for <q>", "search <q> on google/youtube", "google <q>")
+    ys = re.match(r"^(?:search(?:\s+about|\s+for)?|find|play)\s+(.+?)\s+(?:on|in)\s+youtube$", raw, flags=re.IGNORECASE)
     if ys and len(ys.group(1).strip()) <= 140:
-        q = ys.group(1).strip()
+        q = ys.group(1).strip().rstrip(".")
         return AgentAction(action=ActionType.OPEN_APP, text=f"https://www.youtube.com/results?search_query={quote_plus(q)}", label=f"YouTube: {q[:24]}", reason="Instant YouTube search", provider="reflex", model="local-reflex")
 
-    gs = re.match(r"^(?:please |can you )?(?:search(?:\s+for)?(?:\s+on google)?|google)\s+(.+)$", raw, flags=re.IGNORECASE)
+    gs = re.match(r"^(?:search(?:\s+(?:about|for|on\s+google))?|google)\s+(.+)$", raw, flags=re.IGNORECASE)
     if (
         gs
         and not re.search(r"\b(page|screen|file|folder|tab|screen pe|here|this)\b", gs.group(1), flags=re.IGNORECASE)
         and not re.match(r"^(chrome|docs|drive|meet|maps|translate|calendar|photos|mail)\b", gs.group(1).strip(), flags=re.IGNORECASE)
         and len(gs.group(1).strip()) <= 140
     ):
-        q = re.sub(r"\s+on google$", "", gs.group(1).strip(), flags=re.IGNORECASE).strip()
-        if q:
+        q = re.sub(r"^(?:about|for)\s+(?:the\s+)?", "", gs.group(1).strip(), flags=re.IGNORECASE).strip()
+        q = re.sub(r"\s+on google$", "", q, flags=re.IGNORECASE).strip().rstrip(".,?!")
+        q_tokens = [tok.lower() for tok in q.split() if tok]
+        # Never fire Google searches on incomplete speech fragments ("search about", "search about the")
+        if q and not all(tok in _DANGLING_SEARCH_TOKENS for tok in q_tokens) and q_tokens[-1] not in _DANGLING_SEARCH_TOKENS:
             return AgentAction(action=ActionType.OPEN_APP, text=f"https://www.google.com/search?q={quote_plus(q)}", label=f"Search: {q[:24]}", reason="Instant web search", provider="reflex", model="local-reflex")
 
     lean = _strip_conversational_fillers(text.replace(".", " ")).strip()

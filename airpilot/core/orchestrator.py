@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections import deque
+import re
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
 
 from airpilot.audio.live_bridge import LiveVoiceBridge
 from airpilot.core.capture import FrameDiffDetector, encode_frame
@@ -396,6 +398,22 @@ class Orchestrator:
         if reflex_chain is not None and mode != ControlMode.GUIDE:
             frame = self.capture_current_frame()
             if frame is not None and my_gen == self._task_gen:
+                # When browser is already active, perform Skydive in-tab address-bar typing instead of spawning extra tabs!
+                if (
+                    len(reflex_chain) == 1
+                    and reflex_chain[0].action == ActionType.OPEN_APP
+                    and reflex_chain[0].text.startswith("https://www.google.com/search?q=")
+                    and frame.active_app.lower() in {"chrome.exe", "msedge.exe", "firefox.exe"}
+                ):
+                    qs = parse_qs(urlparse(reflex_chain[0].text).query)
+                    q_txt = (qs.get("q") or [""])[0].strip()
+                    if q_txt:
+                        reflex_chain = [
+                            AgentAction(action=ActionType.HOTKEY, keys=["ctrl", "l"], label="Address bar", reason="Focus search bar", provider="reflex", model="local-reflex"),
+                            AgentAction(action=ActionType.WAIT, seconds=0.14, label="Ready", reason="Wait for address bar focus", provider="reflex", model="local-reflex"),
+                            AgentAction(action=ActionType.TYPE, text=q_txt, label=f"Typing: {q_txt[:26]}", reason="Type search query", provider="reflex", model="local-reflex"),
+                            AgentAction(action=ActionType.KEY, key="enter", label="Searching...", reason="Submit search", provider="reflex", model="local-reflex"),
+                        ]
                 ok_all = True
                 last_msg = ""
                 for act in reflex_chain:
@@ -442,6 +460,8 @@ class Orchestrator:
         hints = self.memory.relevant_hints(goal)
         recent_click_pts: list[tuple[int, int]] = []
         recent_alt_tabs = 0
+        last_type_norm = ""
+        pressed_enter_since_type = False
         last_mutating_action: ActionType | None = None
         last_mutating_win: tuple[str, str] | None = None
 
@@ -548,6 +568,22 @@ class Orchestrator:
                         return
                 time.sleep(max(0.08, self.config.step_delay_ms / 1000.0))
                 continue
+
+            # Universal duplicate-TYPE breaker: NEVER re-type identical text (even with comma/space diffs like 50,000 vs 50000)!
+            if action.action == ActionType.TYPE:
+                cur_type_norm = re.sub(r"[^a-z0-9]+", "", (action.text or "").lower())
+                if cur_type_norm and cur_type_norm == last_type_norm:
+                    if not pressed_enter_since_type and any(k in self._active_goal_low for k in ("search", "google", "find", "go to", "open ", "youtube")):
+                        self.driver.press_key("enter")
+                        self.on_caption("Submitted search.")
+                    else:
+                        self.on_caption("Stopped duplicate typing.")
+                    self._set_state(AgentState.IDLE, "Completed")
+                    return
+                last_type_norm = cur_type_norm
+                pressed_enter_since_type = False
+            elif action.action == ActionType.KEY and action.key.lower().strip() == "enter":
+                pressed_enter_since_type = True
 
             status, note = self._process_action(task_id, action, frame, mode, latency_ms)
             last_mutating_action = action.action if status == "ok" else None
@@ -736,13 +772,16 @@ class Orchestrator:
                 return "ok", f"scroll dx={action.scroll_dx} dy={dy}"
 
             if a == ActionType.TYPE:
-                if self.config.action_speed == "deliberate" and self.config.typing_mode == "auto":
-                    for ch in action.text:
-                        self.driver.type_text(ch, mode="unicode")
-                        time.sleep(0.025)
+                pace_map = {"deliberate": 0.052, "balanced": 0.022, "fast": 0.006}
+                delay = pace_map.get((self.config.action_speed or "balanced").lower(), 0.022)
+                if self.config.typing_mode == "clipboard":
+                    self.driver.type_text(action.text, mode="clipboard")
                 else:
-                    self.driver.type_text(action.text, mode=self.config.typing_mode)
-                return "ok", f"typed {len(action.text)} chars"
+                    try:
+                        self.driver.type_text(action.text, mode=self.config.typing_mode, char_delay_s=delay)  # type: ignore[call-arg]
+                    except TypeError:
+                        self.driver.type_text(action.text, mode=self.config.typing_mode)
+                return "ok", f"typed {action.text[:48]!r}"
 
             if a == ActionType.KEY:
                 self.driver.press_key(action.key)
@@ -895,8 +934,9 @@ class Orchestrator:
                     last_emit[0] = now
                     self.on_overlay(OverlayItem(kind="cursor", x=ix, y=iy, label=label, color=color, ttl_seconds=1.6, created_at=now))
 
-            speed_dur = {"deliberate": 0.42, "balanced": 0.20, "fast": 0.11}.get(
-                (self.config.action_speed or "balanced").lower(), 0.20
+            # 0.0 lets driver use distance-scaled curved 120Hz arc (0.22-0.46s) in balanced mode
+            speed_dur = {"deliberate": 0.58, "balanced": 0.0, "fast": 0.13}.get(
+                (self.config.action_speed or "balanced").lower(), 0.0
             )
             self.driver.smooth_move_to(
                 x,
