@@ -215,7 +215,7 @@ class OpenAICompatProvider(ComputerUseProvider):
         payload = {
             "model": model,
             "temperature": self.config.temperature,
-            "max_tokens": min(380, self.config.max_tokens),
+            "max_tokens": min(700, self.config.max_tokens),
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},

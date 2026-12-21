@@ -24,6 +24,15 @@ VISION_NAME_HINTS = (
     "bakllava",
 )
 
+NON_VISION_HINTS = (
+    "gpt-oss",
+    "allam",
+    "prompt-guard",
+    "deepseek-chat",
+    "deepseek-r1",
+    "deepseek-reasoner",
+)
+
 
 @dataclass(slots=True)
 class OllamaModelInfo:
@@ -82,6 +91,8 @@ def list_ollama_models(base_url: str = "http://localhost:11434", timeout_s: floa
 def model_supports_vision(base_url: str, model: str, timeout_s: float = 2.0) -> bool:
     """Best-effort check whether an Ollama/compat model supports image inputs."""
     low = (model or "").lower()
+    if any(hint in low for hint in NON_VISION_HINTS):
+        return False
     if any(hint in low for hint in VISION_NAME_HINTS):
         return True
     origin = _ollama_origin(base_url)

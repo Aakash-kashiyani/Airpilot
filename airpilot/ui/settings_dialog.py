@@ -244,12 +244,17 @@ class SettingsDialog(QDialog):
         self._auto_start_voice.setChecked(self.cfg.voice.auto_start_voice)
         form.addRow("", self._auto_start_voice)
 
-        self._groq_stt_enabled = QCheckBox("Use Groq Whisper Turbo for fast cloud STT when Groq key is set")
+        self._groq_stt_enabled = QCheckBox("Use Groq Whisper for fast flagship cloud STT when Groq key is set")
         self._groq_stt_enabled.setChecked(self.cfg.voice.groq_stt_enabled)
         form.addRow("", self._groq_stt_enabled)
 
+        self._groq_stt_model = QComboBox()
+        self._groq_stt_model.addItems(["whisper-large-v3", "whisper-large-v3-turbo"])
+        self._groq_stt_model.setCurrentText(self.cfg.voice.groq_stt_model or "whisper-large-v3")
+        form.addRow("Groq speech model:", self._groq_stt_model)
+
         self._local_stt = QComboBox()
-        self._local_stt.addItems(["base", "tiny", "small", "base.en", "tiny.en"])
+        self._local_stt.addItems(["small", "base", "tiny", "base.en", "tiny.en"])
         self._local_stt.setCurrentText(self.cfg.voice.local_stt_model)
         form.addRow("Local speech model (99 langs):", self._local_stt)
 
@@ -538,6 +543,7 @@ class SettingsDialog(QDialog):
         self.cfg.voice.live_provider = self._voice_provider.currentText()
         self.cfg.voice.auto_start_voice = self._auto_start_voice.isChecked()
         self.cfg.voice.groq_stt_enabled = self._groq_stt_enabled.isChecked()
+        self.cfg.voice.groq_stt_model = self._groq_stt_model.currentText()
         self.cfg.voice.local_stt_model = self._local_stt.currentText()
         self.cfg.voice.local_language = self._local_lang.currentText()
         self.cfg.voice.speak_replies = self._voice_speak.isChecked()

@@ -53,6 +53,7 @@ class VoiceConfig:
     vad_threshold: float = 0.004
     speak_replies: bool = True
     groq_stt_enabled: bool = True
+    groq_stt_model: str = "whisper-large-v3"
     gemini_voice: str = "Puck"
     openai_voice: str = "alloy"
 
@@ -86,7 +87,7 @@ class CaptureConfig:
     scope: str = CaptureScope.MONITOR.value
     monitor_index: int = 1
     max_width: int = 1440
-    jpeg_quality: int = 72
+    jpeg_quality: int = 82
     live_fps: float = 1.0
     diff_threshold: float = 0.015  # skip identical frames
     exclude_overlay_from_capture: bool = True

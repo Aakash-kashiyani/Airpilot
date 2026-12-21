@@ -1051,6 +1051,34 @@ def test_cross_lingual_intent_recall_and_zero_diff_detection(tmp_path: Path) -> 
     assert "NO screen change detected" in seen_histories[1][-1]["note"]
 
 
+def test_max_model_defaults_and_non_vision_cloud_guard() -> None:
+    from airpilot.audio.live_bridge import LiveVoiceBridge
+    from airpilot.providers.ollama_helper import model_supports_vision
+
+    cfg = AirPilotConfig()
+    assert cfg.voice.groq_stt_model == "whisper-large-v3"
+    assert cfg.capture.max_width == 1440 and cfg.capture.jpeg_quality == 82
+    assert not model_supports_vision("https://api.groq.com/openai/v1", "openai/gpt-oss-120b")
+    assert model_supports_vision("https://api.groq.com/openai/v1", "qwen/qwen3.8-27b")
+
+    secrets = SecretStore(use_keyring=False)
+    secrets.set("groq", "gsk-max-test")
+    bridge = LiveVoiceBridge(
+        config=cfg,
+        secrets=secrets,
+        capture_frame=lambda: None,
+        on_transcript=lambda *_: None,
+        on_level=lambda *_: None,
+        on_status=lambda *_: None,
+        on_dispatch_task=lambda *_: None,
+        on_stop_task=lambda: None,
+        on_highlight=lambda *_: None,
+    )
+    sess = bridge._create_local_voice_session()
+    assert sess.groq_stt_model == "whisper-large-v3"
+
+
+
 
 
 

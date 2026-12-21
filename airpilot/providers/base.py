@@ -58,7 +58,7 @@ def build_system_prompt(
     if ui_elements:
         prioritized = [e for e in ui_elements if (e.title or e.value).strip()] or ui_elements
         ui_block = "\n".join(
-            el.summary_norm(source_rect) if source_rect is not None else el.summary() for el in prioritized[:16]
+            el.summary_norm(source_rect) if source_rect is not None else el.summary() for el in prioritized[:24]
         )
         ui_rule = "- For 'ui_click', copy exact numeric integer element_id from UI.\n"
     else:

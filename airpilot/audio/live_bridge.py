@@ -111,6 +111,7 @@ class LiveVoiceBridge:
             barge_in=self.config.voice.barge_in_enabled,
             groq_api_key=groq_key,
             groq_base_url=groq_url,
+            groq_stt_model=self.config.voice.groq_stt_model or "whisper-large-v3",
             on_transcript=self.on_transcript,
             on_level=self.on_level,
             on_status=self.on_status,
