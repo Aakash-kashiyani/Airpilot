@@ -286,7 +286,7 @@ class SettingsDialog(QDialog):
 
         inputs, outputs = list_audio_devices()
         self._in_dev = QComboBox()
-        self._in_dev.addItem("System Default", None)
+        self._in_dev.addItem("Auto Best Mic (Recommended WASAPI)", None)
         for idx, dname in inputs:
             self._in_dev.addItem(f"[{idx}] {dname}", idx)
             if idx == self.cfg.voice.input_device:
@@ -402,6 +402,11 @@ class SettingsDialog(QDialog):
         self._border_glow = QCheckBox("Show glowing border while AirPilot is active")
         self._border_glow.setChecked(self.cfg.show_border_glow)
         form.addRow("", self._border_glow)
+
+        self._action_speed = QComboBox()
+        self._action_speed.addItems(["balanced", "deliberate", "fast"])
+        self._action_speed.setCurrentText(self.cfg.action_speed or "balanced")
+        form.addRow("Action speed (Skydive):", self._action_speed)
 
         self._hk_toggle = QLineEdit(self.cfg.hotkeys.toggle_bar)
         self._hk_stop = QLineEdit(self.cfg.hotkeys.emergency_stop)
@@ -574,6 +579,7 @@ class SettingsDialog(QDialog):
         self.cfg.capture.include_ui_tree = self._include_ui_tree.isChecked()
         self.cfg.overlay_enabled = self._overlay_enabled.isChecked()
         self.cfg.show_border_glow = self._border_glow.isChecked()
+        self.cfg.action_speed = self._action_speed.currentText()
 
         self.cfg.hotkeys.toggle_bar = self._hk_toggle.text().strip() or "<ctrl>+<space>"
         self.cfg.hotkeys.emergency_stop = self._hk_stop.text().strip() or "<esc>"

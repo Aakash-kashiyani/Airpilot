@@ -1,4 +1,4 @@
-FROM qwen3-vl:2b-instruct
+FROM qwen3-vl:4b-instruct
 
 PARAMETER temperature 0.05
 PARAMETER top_p 0.85
@@ -27,3 +27,6 @@ MESSAGE assistant "{\"action\":\"done\",\"text\":\"Aapke screen par browser aur 
 
 MESSAGE user "GOAL: Scroll down a little"
 MESSAGE assistant "{\"action\":\"scroll\",\"scroll_dy\":-4,\"label\":\"Scroll down\",\"reason\":\"Scroll page downward.\"}"
+
+MESSAGE user "GOAL: Chrome kholo"
+MESSAGE assistant "{\"action\":\"open_app\",\"text\":\"chrome\",\"label\":\"Opening Chrome\",\"reason\":\"Launch Chrome.\"}"

@@ -408,6 +408,8 @@ class Orchestrator:
                 if ok_all:
                     self._recent_turns.append((goal, last_msg))
                     self.on_caption(last_msg)
+                    if mode == ControlMode.GUIDE or self.config.action_speed == "deliberate":
+                        self.live_voice.speak(last_msg)
                     self._set_state(AgentState.IDLE, "Completed")
                     return
 
@@ -717,7 +719,12 @@ class Orchestrator:
                 return "ok", f"scroll dx={action.scroll_dx} dy={dy}"
 
             if a == ActionType.TYPE:
-                self.driver.type_text(action.text, mode=self.config.typing_mode)
+                if self.config.action_speed == "deliberate" and self.config.typing_mode == "auto":
+                    for ch in action.text:
+                        self.driver.type_text(ch, mode="unicode")
+                        time.sleep(0.025)
+                else:
+                    self.driver.type_text(action.text, mode=self.config.typing_mode)
                 return "ok", f"typed {len(action.text)} chars"
 
             if a == ActionType.KEY:
@@ -813,6 +820,8 @@ class Orchestrator:
                     )
                 )
                 self.on_caption(action.label or action.reason)
+                if mode == ControlMode.GUIDE:
+                    self.live_voice.speak(action.label or action.text or action.reason)
                 return "guide", "highlight shown"
 
             if a == ActionType.ANNOTATE:
@@ -832,6 +841,8 @@ class Orchestrator:
                     )
                 )
                 self.on_caption(action.label or action.reason)
+                if mode == ControlMode.GUIDE:
+                    self.live_voice.speak(action.label or action.text or action.reason)
                 return "guide", "annotation shown"
 
             if a == ActionType.CLEAR_OVERLAY:
@@ -867,10 +878,13 @@ class Orchestrator:
                     last_emit[0] = now
                     self.on_overlay(OverlayItem(kind="cursor", x=ix, y=iy, label=label, color=color, ttl_seconds=1.6, created_at=now))
 
+            speed_dur = {"deliberate": 0.42, "balanced": 0.20, "fast": 0.11}.get(
+                (self.config.action_speed or "balanced").lower(), 0.20
+            )
             self.driver.smooth_move_to(
                 x,
                 y,
-                duration_s=0.0,
+                duration_s=speed_dur,
                 on_step=_on_step,
             )
         else:

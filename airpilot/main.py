@@ -80,6 +80,7 @@ class AirPilotApp:
     def _wire_signals(self) -> None:
         self.bridge.state_changed.connect(self._on_state)
         self.bridge.caption_changed.connect(self.bar.set_caption)
+        self.bridge.caption_changed.connect(self.orb.show_caption)
         self.bridge.overlay_added.connect(self._on_overlay)
         self.bridge.overlay_cleared.connect(self.overlay.clear_items)
         self.bridge.confirm_requested.connect(self._on_confirm)

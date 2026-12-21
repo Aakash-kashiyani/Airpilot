@@ -76,6 +76,7 @@ def build_system_prompt(
         "- open_app ALWAYS needs non-empty 'text' ('chrome','notepad','https://youtube.com'). Focus app BEFORE hotkeys/typing.\n"
         "- Batch up to 4 steps with \"steps\":[...] (e.g. open_app->wait->hotkey or click->type->enter).\n"
         "- scroll: scroll_dy -5 down, +5 up. Never emit 'error'. Never repeat unchanged failed steps.\n"
+        "- Live mic voice & typing are BOTH active while you view the screen — you DO hear the user via STT. Never say you lack microphone access.\n"
         "- Never ask_confirm for questions/apps/tabs/minimizing/typing; answer via action='done' with 'text'.\n"
         f"{ui_rule}"
         'Ex: {"action":"done","text":"Done","steps":[{"action":"open_app","text":"chrome","label":"Chrome"},{"action":"wait","seconds":0.3},{"action":"hotkey","keys":["ctrl","l"]},{"action":"type","text":"youtube.com\\n"}],"reason":"Open"}\n'

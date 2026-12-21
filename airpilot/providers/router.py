@@ -180,6 +180,12 @@ class ProviderRouter:
                         self._rate_limit_until[slot] = until
                 continue
 
+        return AgentAction(
+            action=ActionType.ERROR,
+            reason="All configured providers failed — " + " | ".join(errors),
+            provider="router",
+        )
+
     @staticmethod
     def _cooldown_seconds_for_error(err_msg: str) -> float:
         low = err_msg.lower()
@@ -198,8 +204,3 @@ class ProviderRouter:
         if any(tok in low for tok in ("404", "500", "502", "503", "504")):
             return 45.0
         return 20.0
-        return AgentAction(
-            action=ActionType.ERROR,
-            reason="All configured providers failed — " + " | ".join(errors),
-            provider="router",
-        )

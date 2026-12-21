@@ -44,13 +44,13 @@ class VoiceConfig:
     auto_start_voice: bool = False
     local_stt_model: str = "base"
     local_language: str = "auto"  # "auto" (all 99+ languages) or ISO code like "en", "hi", "es"
-    local_silence_seconds: float = 0.45
+    local_silence_seconds: float = 0.55
     input_device: int | None = None
     output_device: int | None = None
     sample_rate_in: int = 16000
     sample_rate_out: int = 24000
     barge_in_enabled: bool = True
-    vad_threshold: float = 0.004
+    vad_threshold: float = 0.003
     speak_replies: bool = True
     groq_stt_enabled: bool = True
     groq_stt_model: str = "whisper-large-v3"
@@ -116,6 +116,7 @@ class AirPilotConfig:
     show_border_glow: bool = False
     step_delay_ms: int = 15
     typing_mode: str = "auto"  # "auto" | "unicode" | "clipboard"
+    action_speed: str = "balanced"  # "deliberate" | "balanced" | "fast"
     custom_tools_path: str = str(APP_DIR / "tools.json")
     providers: dict[str, ProviderConfig] = field(
         default_factory=lambda: {
@@ -194,6 +195,7 @@ class AirPilotConfig:
             show_border_glow=bool(data.get("show_border_glow", defaults.show_border_glow)),
             step_delay_ms=int(data.get("step_delay_ms", defaults.step_delay_ms)),
             typing_mode=str(data.get("typing_mode", defaults.typing_mode)),
+            action_speed=str(data.get("action_speed", defaults.action_speed)),
             custom_tools_path=str(data.get("custom_tools_path", defaults.custom_tools_path)),
             providers=providers,
             voice=voice,

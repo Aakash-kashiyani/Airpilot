@@ -18,6 +18,8 @@ from typing import Any, Callable
 import httpx
 import numpy as np
 
+from airpilot.audio.audio_io import open_resampled_input_stream
+
 STOP_COMMANDS = {
     "stop", "stop it", "stop now", "stop bro", "cancel", "abort", "halt", "quit task", "emergency stop",
     "ruko", "ruko bhai", "rukka", "rukka bai", "ruk jao", "band karo", "bas karo", "chhod do", "mat karo",
@@ -46,11 +48,13 @@ def classify_voice_command(transcript: str) -> str | None:
 
 
 def is_ignored_transcript(text: str) -> bool:
-    """Filter empty noise, single short filler words, and known Whisper silence hallucinations."""
+    """Filter empty noise, single filler noise, and known Whisper silence hallucinations."""
     norm = re.sub(r"\s+", " ", _PUNCT_RE.sub(" ", text.lower())).strip()
     if not norm or len(norm) < 2:
         return True
     if classify_voice_command(norm) is not None:
+        return False
+    if norm in _SHORT_COMMAND_WHITELIST:
         return False
     if norm in HALLUCINATION_PHRASES:
         return True
@@ -62,35 +66,54 @@ def is_ignored_transcript(text: str) -> bool:
     return False
 
 
-def has_real_speech(audio: np.ndarray, noise_floor: float = 0.001) -> bool:
-    """Reject quiet laptop fan hum, steady AC tones, or clicks before amplifying & sending to STT."""
+_SHORT_COMMAND_WHITELIST = {"yes", "no", "go", "run", "tab", "esc", "up", "end", "cut"}
+
+
+def highpass_voice_filter(audio: np.ndarray, cutoff_hz: float = 20.0, sample_rate: int = 16000) -> np.ndarray:
+    """Remove DC offset and sub-20 Hz wind/handling thumps cleanly while preserving full voice bass."""
+    if audio.size < 32:
+        return audio.astype(np.float32, copy=False)
+    arr = audio.astype(np.float32, copy=False)
+    arr = arr - float(np.mean(arr))
+    win = max(16, int(round(sample_rate / max(10.0, cutoff_hz))))
+    if arr.size <= win:
+        return arr
+    kernel = np.ones(win, dtype=np.float32) / float(win)
+    low_band = np.convolve(arr, kernel, mode="same")
+    return (arr - low_band).astype(np.float32, copy=False)
+
+
+def has_real_speech(audio: np.ndarray, noise_floor: float = 0.0005) -> bool:
+    """Reject dead zero/constant hum while letting quiet real voices through cleanly."""
     if audio.size == 0:
         return False
-    rms = float(np.sqrt(np.mean(audio * audio)))
-    peak = float(np.max(np.abs(audio)))
-    min_rms = max(0.0018, noise_floor * 2.0)
-    min_peak = max(0.009, noise_floor * 4.5)
+    hp = highpass_voice_filter(audio)
+    rms = float(np.sqrt(np.mean(hp * hp)))
+    peak = float(np.max(np.abs(hp)))
+    min_rms = max(0.0008, noise_floor * 1.6)
+    min_peak = max(0.004, noise_floor * 3.5)
     if rms < min_rms or peak < min_peak:
         return False
-    if audio.size >= 16 and float(np.std(np.diff(audio))) < 0.00035:
+    if hp.size >= 16 and float(np.std(np.diff(hp))) < 0.00022:
         return False
     return True
 
 
-def normalize_audio_for_stt(audio: np.ndarray, target_peak: float = 0.85, max_gain: float = 12.0) -> np.ndarray:
-    """Boost quiet laptop microphones cleanly without over-amplifying ambient fan static."""
+def normalize_audio_for_stt(audio: np.ndarray, target_peak: float = 0.85, max_gain: float = 20.0) -> np.ndarray:
+    """High-pass & boost quiet laptop microphones cleanly for accurate STT."""
     if audio.size == 0:
         return audio
-    peak = float(np.max(np.abs(audio)))
+    cleaned = highpass_voice_filter(audio)
+    peak = float(np.max(np.abs(cleaned)))
     if peak < 1e-5:
-        return audio
+        return cleaned
     gain = min(max_gain, target_peak / peak)
-    return np.clip(audio * gain, -1.0, 1.0).astype(np.float32)
+    return np.clip(cleaned * gain, -1.0, 1.0).astype(np.float32)
 
 
-def compute_adaptive_threshold(noise_floor: float, base_floor: float = 0.0028, ceiling: float = 0.025) -> float:
+def compute_adaptive_threshold(noise_floor: float, base_floor: float = 0.0022, ceiling: float = 0.022) -> float:
     """Adaptive energy VAD threshold scaled cleanly to the user's real microphone floor."""
-    return max(base_floor, min(ceiling, noise_floor * 6.0))
+    return max(base_floor, min(ceiling, noise_floor * 4.5))
 
 
 def pcm_float32_to_wav_bytes(audio: np.ndarray, sample_rate: int = 16000) -> bytes:
@@ -125,6 +148,11 @@ def transcribe_via_groq(
     }
     if language:
         data["language"] = language
+    else:
+        data["prompt"] = (
+            "AirPilot desktop voice command in English, Hindi, Hinglish, or user language: "
+            "open Chrome, YouTube, search, click, scroll, type, yes, no, stop."
+        )
     files = {"file": ("speech.wav", wav_bytes, "audio/wav")}
     headers = {"Authorization": f"Bearer {api_key}"}
 
@@ -140,13 +168,13 @@ def transcribe_via_groq(
             for seg in segments:
                 if not isinstance(seg, dict):
                     continue
-                if float(seg.get("no_speech_prob", 0.0) or 0.0) > 0.60:
+                if float(seg.get("no_speech_prob", 0.0) or 0.0) > 0.75:
                     continue
                 avg_lp = seg.get("avg_logprob")
-                if avg_lp is not None and float(avg_lp) < -1.15:
+                if avg_lp is not None and float(avg_lp) < -1.75:
                     continue
                 comp = seg.get("compression_ratio")
-                if comp is not None and float(comp) > 2.4:
+                if comp is not None and float(comp) > 2.6:
                     continue
                 txt = str(seg.get("text") or "").strip()
                 if txt:
@@ -184,7 +212,6 @@ HALLUCINATION_PHRASES = {
     "um",
     "okay",
     "ok",
-    "yeah",
     "yes",
     "no",
     "the",
@@ -409,7 +436,9 @@ class LocalVoiceSession:
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._stt_thread: threading.Thread | None = None
         self._audio_queue: queue.Queue[bytes] = queue.Queue()
+        self._stt_queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=8)
         self._stream = None
         self._whisper = None
         self._stt_http: httpx.Client | None = None
@@ -459,6 +488,13 @@ class LocalVoiceSession:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self._thread = None
+        try:
+            self._stt_queue.put_nowait(None)
+        except Exception:
+            pass
+        if self._stt_thread and self._stt_thread.is_alive():
+            self._stt_thread.join(timeout=2.0)
+        self._stt_thread = None
         if self._stt_http is not None:
             try:
                 self._stt_http.close()
@@ -490,9 +526,28 @@ class LocalVoiceSession:
             self.on_status(f"Local STT unavailable: {exc}")
             return False
 
+    def _stt_worker(self) -> None:
+        """Transcribe & dispatch asynchronously so live mic capture NEVER blocks on network STT."""
+        while not self._stop_event.is_set():
+            try:
+                audio = self._stt_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if audio is None or self._stop_event.is_set():
+                break
+            self._transcribe_and_dispatch(audio)
+
+    def _enqueue_utterance(self, audio: np.ndarray) -> None:
+        if self._stt_queue.full():
+            try:
+                self._stt_queue.get_nowait()
+            except queue.Empty:
+                pass
+        self._stt_queue.put(audio)
+
     def _run(self) -> None:
         try:
-            import sounddevice as sd  # type: ignore
+            import sounddevice as sd  # type: ignore  # noqa: F401
         except Exception as exc:
             self.on_status(f"Microphone unavailable: {exc}")
             return
@@ -501,25 +556,24 @@ class LocalVoiceSession:
             return
 
         self._speaker.start()
+        self._stt_thread = threading.Thread(target=self._stt_worker, daemon=True, name="airpilot-stt-worker")
+        self._stt_thread.start()
 
-        def _mic_cb(indata, _frames, _time_info, _status) -> None:  # type: ignore[no-untyped-def]
+        def _on_mono_16k(arr: np.ndarray) -> None:
             if self._stop_event.is_set():
                 return
-            arr = np.asarray(indata, dtype=np.float32).reshape(-1)
             rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
-            self.on_level(min(1.0, rms * 85.0))
-            self._audio_queue.put(arr.tobytes())
+            meter = min(1.0, (rms * 140.0) ** 0.65)
+            self.on_level(meter)
+            self._audio_queue.put(arr.astype(np.float32, copy=False).tobytes())
 
         try:
-            self._stream = sd.InputStream(
-                samplerate=self.sample_rate,
-                channels=1,
-                dtype="float32",
-                blocksize=768,
+            self._stream = open_resampled_input_stream(
                 device=self.input_device,
-                callback=_mic_cb,
+                target_rate=self.sample_rate,
+                blocksize_target=768,
+                on_mono_16k=_on_mono_16k,
             )
-            self._stream.start()
         except Exception as exc:
             self.on_status(f"Mic start error: {exc}")
             return
@@ -529,10 +583,10 @@ class LocalVoiceSession:
             self._speaker.speak("Ready.")
 
         speaking = False
-        pre_roll: deque[np.ndarray] = deque(maxlen=5)  # preserve first ~220ms syllable onset
+        pre_roll: deque[np.ndarray] = deque(maxlen=8)  # preserve ~380ms syllable onset
         speech_chunks: list[np.ndarray] = []
         silence_start = 0.0
-        noise_floor = min(0.004, max(0.0001, self.vad_threshold * 0.25))
+        noise_floor = min(0.003, max(0.0001, self.vad_threshold * 0.25))
 
         while not self._stop_event.is_set():
             try:
@@ -540,11 +594,13 @@ class LocalVoiceSession:
             except queue.Empty:
                 continue
             chunk = np.frombuffer(raw, dtype=np.float32)
-            rms = float(np.sqrt(np.mean(chunk * chunk))) if chunk.size else 0.0
+            # Remove DC offset in chunk before RMS VAD check so fan bias doesn't mask quiet voice
+            centered = chunk - float(np.mean(chunk)) if chunk.size else chunk
+            rms = float(np.sqrt(np.mean(centered * centered))) if centered.size else 0.0
             now = time.monotonic()
 
             if self._speaker.is_speaking:
-                barge_thresh = max(0.018, compute_adaptive_threshold(noise_floor, base_floor=0.003) * 3.0)
+                barge_thresh = max(0.014, compute_adaptive_threshold(noise_floor, base_floor=0.0025) * 3.0)
                 if self.barge_in and rms >= barge_thresh:
                     self._speaker.interrupt()
                     speaking = True
@@ -559,17 +615,17 @@ class LocalVoiceSession:
                 silence_start = 0.0
                 continue
 
-            if not speaking and self._speaker.in_cooldown(0.55):
+            if not speaking and self._speaker.in_cooldown(0.25):
                 pre_roll.clear()
                 speech_chunks = []
                 silence_start = 0.0
                 continue
 
             if not speaking:
-                noise_floor = 0.96 * noise_floor + 0.04 * min(rms, 0.01)
+                noise_floor = 0.96 * noise_floor + 0.04 * min(rms, 0.008)
                 pre_roll.append(chunk)
 
-            start_thresh = compute_adaptive_threshold(noise_floor, base_floor=max(0.0028, self.vad_threshold * 0.65))
+            start_thresh = compute_adaptive_threshold(noise_floor, base_floor=max(0.0018, self.vad_threshold * 0.65))
             keep_thresh = start_thresh * 0.55
 
             if rms >= (keep_thresh if speaking else start_thresh):
@@ -590,9 +646,9 @@ class LocalVoiceSession:
                     audio = np.concatenate(speech_chunks) if speech_chunks else np.zeros(0, dtype=np.float32)
                     speech_chunks = []
                     silence_start = 0.0
-                    if audio.size >= int(self.sample_rate * 0.36) and has_real_speech(audio, noise_floor):
+                    if audio.size >= int(self.sample_rate * 0.22) and has_real_speech(audio, noise_floor):
                         boosted = normalize_audio_for_stt(audio)
-                        self._transcribe_and_dispatch(boosted)
+                        self._enqueue_utterance(boosted)
                     else:
                         self.on_status("Listening (All Languages)...")
 

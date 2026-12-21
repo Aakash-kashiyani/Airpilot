@@ -1078,6 +1078,50 @@ def test_max_model_defaults_and_non_vision_cloud_guard() -> None:
     assert sess.groq_stt_model == "whisper-large-v3"
 
 
+def test_wasapi_resampling_highpass_and_skydive_hearing_fixes() -> None:
+    import numpy as np
+
+    from airpilot.audio.audio_io import resample_mono_float32
+    from airpilot.audio.local_voice import highpass_voice_filter, is_ignored_transcript
+    from airpilot.providers.base import build_system_prompt
+
+    # 48 kHz -> 16 kHz resampling preserves duration ratio cleanly (WASAPI compatibility)
+    src = np.sin(np.linspace(0, 20 * np.pi, 4800, dtype=np.float32))
+    dst = resample_mono_float32(src, 48000, 16000)
+    assert dst.shape == (1600,) and dst.dtype == np.float32
+
+    # High-pass filter strips constant DC / sub-85 Hz fan bias while keeping 400 Hz speech tone intact
+    dc_plus_voice = (0.05 + 0.02 * np.sin(2 * np.pi * 400.0 * np.arange(8000) / 16000.0)).astype(np.float32)
+    cleaned = highpass_voice_filter(dc_plus_voice)
+    assert abs(float(np.mean(cleaned))) < 0.002
+    assert float(np.sqrt(np.mean(cleaned * cleaned))) > 0.01
+
+    # Short real commands/confirmations ("yes", "no", "tab") are no longer silenced
+    assert not is_ignored_transcript("yes")
+    assert not is_ignored_transcript("no")
+    assert not is_ignored_transcript("tab")
+
+    # Prompt explicitly confirms mic STT access so LLM never claims it cannot hear user
+    prompt = build_system_prompt("windows", ControlMode.AUTONOMOUS, [])
+    assert "microphone" in prompt.lower() and "never say you lack microphone access" in prompt.lower()
+
+    # Config preserves Skydive action_speed setting cleanly
+    cfg = AirPilotConfig.from_dict({"action_speed": "deliberate"})
+    assert cfg.action_speed == "deliberate"
+
+    # Total provider failure in router must return an ERROR AgentAction, never None
+    fail_cfg = AirPilotConfig(active_provider="gemini", fallback_order=["gemini"])
+    fail_cfg.providers["gemini"].enabled = True
+    sec = SecretStore(use_keyring=False)
+    sec.set("gemini", "bad-key")
+    router = ProviderRouter(fail_cfg, sec)
+    router.providers["gemini"] = ScriptedProvider([], fail=True)
+    frame = FramePacket(b"x", "image/jpeg", 100, 100, Rect(0, 0, 100, 100))
+    err_act = router.next_action("test", frame, [], ControlMode.AUTONOMOUS, "windows", [])
+    assert err_act is not None and err_act.action == ActionType.ERROR
+
+
+
 
 
 

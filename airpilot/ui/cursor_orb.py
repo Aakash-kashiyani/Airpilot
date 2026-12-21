@@ -31,22 +31,27 @@ class CursorOrb(QWidget):
         self._exclude_from_capture = exclude_from_capture
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setFixedSize(290, 92)
+        self.setFixedSize(360, 108)
 
         self._state: AgentState = AgentState.IDLE
         self._voice_active: bool = False
         self._level: float = 0.0
         self._phase: float = 0.0
         self._status_text: str = ""
+        self._caption_text: str = ""
         self._drag_offset: QPoint | None = None
         self._drag_moved: bool = False
         self._stop_hit_rect: QRectF | None = None
-        self._orb_hit_rect = QRectF(117, 4, 56, 56)
+        self._orb_hit_rect = QRectF(152, 4, 56, 56)
 
         self._timer = QTimer(self)
         self._timer.setInterval(33)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
+
+        self._caption_timer = QTimer(self)
+        self._caption_timer.setSingleShot(True)
+        self._caption_timer.timeout.connect(self._clear_caption)
 
         self._position_top_center()
         self.setToolTip("AirPilot • Click orb: voice • Double-click: type/UI • Right-click: menu")
@@ -78,6 +83,18 @@ class CursorOrb(QWidget):
             self._status_text = ""
         if message:
             self.setToolTip(f"AirPilot ({state.value}): {message}\nClick orb: voice • Double-click: bar • Right-click: menu")
+        self.update()
+
+    def show_caption(self, text: str, ttl_ms: int = 3400) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned or cleaned.startswith("Goal: "):
+            return
+        self._caption_text = cleaned[:72]
+        self._caption_timer.start(max(1200, ttl_ms))
+        self.update()
+
+    def _clear_caption(self) -> None:
+        self._caption_text = ""
         self.update()
 
     def set_voice_active(self, active: bool) -> None:
@@ -140,17 +157,25 @@ class CursorOrb(QWidget):
         p.drawEllipse(QRectF(cx - sphere_r, cy - sphere_r, sphere_r * 2, sphere_r * 2))
         self._orb_hit_rect = QRectF(cx - 26, cy - 26, 52, 52)
 
-        # Tiny floating status + '×' stop pill beneath orb ONLY while acting/listening speech
+        # Floating status + '×' stop pill or transient heard/reply toast beneath orb
         busy = self._state in {AgentState.THINKING, AgentState.ACTING, AgentState.PAUSED, AgentState.AWAITING_CONFIRM}
-        label = self._status_text if (busy and self._status_text) else ("Hearing..." if self._level >= 0.18 else "")
+        label = (
+            self._status_text
+            if (busy and self._status_text)
+            else (
+                "Hearing..."
+                if (self._voice_active and self._level >= 0.08)
+                else self._caption_text
+            )
+        )
         self._stop_hit_rect = None
         if label:
             font = QFont("Segoe UI", 8, QFont.Weight.DemiBold)
             p.setFont(font)
             fm = p.fontMetrics()
-            tw = min(210, fm.horizontalAdvance(label))
-            pill_w = tw + (34 if busy else 18)
-            pill = QRectF(cx - pill_w / 2.0, 58.0, pill_w, 23.0)
+            tw = min(295, fm.horizontalAdvance(label))
+            pill_w = tw + (34 if busy else 20)
+            pill = QRectF(cx - pill_w / 2.0, 58.0, pill_w, 24.0)
             p.setBrush(QColor(15, 23, 42, 220))
             p.setPen(QPen(QColor(56, 189, 248, 130), 1.0))
             p.drawRoundedRect(pill, 11.0, 11.0)

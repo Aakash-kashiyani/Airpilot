@@ -152,9 +152,9 @@ def match_fast_reflex_chain(goal: str) -> list[AgentAction] | None:
                 AgentAction(action=ActionType.TYPE, text=text_part, label=f"Typing: {text_part[:24]}", reason="Fast chain: type text", provider="reflex", model="local-reflex"),
             ]
 
-    # Compound chain 2: Chrome / YouTube / Google search in one smooth sequence
+    # Compound chain 2: Chrome / Edge / YouTube / Google search in one smooth sequence
     sm = re.match(
-        r"^(?:please |can you )?(?:open|launch|start)\s+(chrome|google chrome|google|youtube)\s+(?:and|then)\s+(?:search(?:\s+for)?|find|play)\s+(.+)$",
+        r"^(?:please |can you )?(?:open|launch|start)\s+(chrome|google chrome|edge|microsoft edge|google|youtube)\s+(?:and|then)\s+(?:search(?:\s+for)?|find|play)\s+(.+)$",
         raw,
         flags=re.IGNORECASE,
     )
@@ -330,7 +330,7 @@ def match_fast_reflex(goal: str) -> AgentAction | None:
         return AgentAction(action=ActionType.HOTKEY, keys=["win", "up"], label="Maximizing window", reason="Instant reflex: Win+Up", provider="reflex", model="local-reflex")
 
     simple_hotkeys: list[tuple[tuple[str, ...], list[str], str]] = [
-        (("scroll down", "page down", "neeche scroll", "neeche jao", "niche jao", "bajar", "descendre"), ["pagedown"], "Scrolling down"),
+        (("scroll down", "page down", "scroll a bit more", "neeche scroll", "neeche jao", "niche jao", "bajar", "descendre"), ["pagedown"], "Scrolling down"),
         (("scroll up", "page up", "upar scroll", "upar jao", "subir", "monter"), ["pageup"], "Scrolling up"),
         (("scroll to top", "go to top", "top pe jao"), ["home"], "Scrolling to top"),
         (("scroll to bottom", "go to bottom", "neeche end pe jao"), ["end"], "Scrolling to bottom"),
