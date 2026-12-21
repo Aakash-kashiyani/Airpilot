@@ -77,6 +77,8 @@ def build_system_prompt(
         "- Batch up to 4 steps with \"steps\":[...] (e.g. open_app->wait->hotkey or click->type->enter).\n"
         "- scroll: scroll_dy -5 down, +5 up. Never emit 'error'. Never repeat unchanged failed steps.\n"
         "- Live mic voice & typing are BOTH active while you view the screen — you DO hear the user via STT. Never say you lack microphone access.\n"
+        "- Never spam alt+tab or guess blank corners. On YouTube/video players use 'k' (play/pause), 'l' (+10s), 'j' (-10s), 'f' (fullscreen), 'm' (mute).\n"
+        "- If input is casual chatter or background commentary (not a command), reply briefly with action='done' and make NO clicks.\n"
         "- Never ask_confirm for questions/apps/tabs/minimizing/typing; answer via action='done' with 'text'.\n"
         f"{ui_rule}"
         'Ex: {"action":"done","text":"Done","steps":[{"action":"open_app","text":"chrome","label":"Chrome"},{"action":"wait","seconds":0.3},{"action":"hotkey","keys":["ctrl","l"]},{"action":"type","text":"youtube.com\\n"}],"reason":"Open"}\n'
@@ -84,6 +86,44 @@ def build_system_prompt(
         f"{hint_block}"
         f"{tools_line}"
         "Output ONE valid JSON object."
+    )
+
+
+def build_compact_vision_prompt(
+    os_name: str,
+    mode: ControlMode,
+    ui_elements: list[UIElement],
+    source_rect: Any | None = None,
+) -> str:
+    """Crisp, example-clean prompt tuned for local 4B-12B VLMs (avoids spurious clicks/steps loops)."""
+    mode_line = (
+        "GUIDE ONLY: NEVER click/type/hotkey. ONLY use 'highlight', 'annotate', or 'done'."
+        if mode == ControlMode.GUIDE
+        else "ONLY 'ask_confirm' before deleting files, paying, or sending external messages."
+    )
+    if ui_elements:
+        prioritized = [e for e in ui_elements if (e.title or e.value).strip()] or ui_elements
+        ui_lines = "\n".join(
+            el.summary_norm(source_rect) if source_rect is not None else el.summary() for el in prioritized[:14]
+        )
+        ui_block = f"UI (for ui_click use integer element_id):\n{ui_lines}\n"
+    else:
+        ui_block = "UI: (none — do NOT use ui_click)\n"
+    return (
+        f"You are AirPilot ({os_name}, {mode.value}), a desktop voice & vision copilot. "
+        "Live microphone STT and typing are active (you DO hear the user). Understand ANY language; reply in user's language.\n"
+        f"{mode_line}\n"
+        "Reply with ONLY one JSON object:\n"
+        '- Click element: {"action":"click","x":0..1000,"y":0..1000,"label":"..."}\n'
+        '- Open app/URL: {"action":"open_app","text":"chrome","label":"..."}\n'
+        '- Scroll: {"action":"scroll","scroll_dy":-5} (-5=down, +5=up)\n'
+        '- Type text: {"action":"type","text":"..."}\n'
+        '- Single key: {"action":"key","key":"enter"} (video: k=play/pause, l=+10s, j=-10s, m=mute, f=fullscreen)\n'
+        '- Hotkey: {"action":"hotkey","keys":["ctrl","t"]}\n'
+        '- Question / screen summary / casual chat / finished: {"action":"done","text":"short answer"}\n'
+        "If the user asks a question (can you hear me, what is on screen) or is just chatting, "
+        'ALWAYS use {"action":"done","text":"..."} with NO click and NO alt+tab.\n'
+        f"{ui_block}"
     )
 
 

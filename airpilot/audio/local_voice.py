@@ -19,6 +19,8 @@ import httpx
 import numpy as np
 
 from airpilot.audio.audio_io import open_resampled_input_stream
+from airpilot.audio.vad_silero import SpeakerOutputMonitor, StreamingSileroVAD, has_wake_word, strip_wake_word
+from airpilot.core.config import APP_DIR
 
 STOP_COMMANDS = {
     "stop", "stop it", "stop now", "stop bro", "cancel", "abort", "halt", "quit task", "emergency stop",
@@ -446,6 +448,30 @@ class LocalVoiceSession:
         self._last_spoken_text: str = ""
         self._last_spoken_at: float = 0.0
         self._speaker = LocalSpeaker()
+        self._vad = StreamingSileroVAD()
+        self._speaker_mon = SpeakerOutputMonitor(active_threshold=0.015, hold_seconds=1.1)
+        self._manual_listen_until: float = 0.0
+        self._last_media_hint_at: float = 0.0
+        self._voice_log_path = APP_DIR / "voice.log"
+
+    def _log_voice(self, tag: str, detail: str = "") -> None:
+        try:
+            self._voice_log_path.parent.mkdir(parents=True, exist_ok=True)
+            if self._voice_log_path.exists() and self._voice_log_path.stat().st_size > 200_000:
+                self._voice_log_path.write_text("", encoding="utf-8")
+            ts = time.strftime("%H:%M:%S")
+            with self._voice_log_path.open("a", encoding="utf-8") as fh:
+                fh.write(f"[{ts}] {tag}: {detail}\n")
+        except Exception:
+            pass
+
+    def arm_manual_listen(self, duration_s: float = 7.0) -> None:
+        """Allow the next spoken command even while YouTube/media audio plays through speakers."""
+        self._manual_listen_until = time.monotonic() + max(2.0, duration_s)
+        self._speaker.interrupt()
+        self.on_status("Listening for you...")
+        self.on_transcript("AirPilot", "Listening for your command...")
+        self._log_voice("MANUAL_ARM", f"{duration_s:.1f}s")
 
     @property
     def is_running(self) -> bool:
@@ -530,20 +556,21 @@ class LocalVoiceSession:
         """Transcribe & dispatch asynchronously so live mic capture NEVER blocks on network STT."""
         while not self._stop_event.is_set():
             try:
-                audio = self._stt_queue.get(timeout=0.25)
+                item = self._stt_queue.get(timeout=0.25)
             except queue.Empty:
                 continue
-            if audio is None or self._stop_event.is_set():
+            if item is None or self._stop_event.is_set():
                 break
-            self._transcribe_and_dispatch(audio)
+            audio, media_active = item
+            self._transcribe_and_dispatch(audio, media_active=media_active)
 
-    def _enqueue_utterance(self, audio: np.ndarray) -> None:
+    def _enqueue_utterance(self, audio: np.ndarray, media_active: bool = False) -> None:
         if self._stt_queue.full():
             try:
                 self._stt_queue.get_nowait()
             except queue.Empty:
                 pass
-        self._stt_queue.put(audio)
+        self._stt_queue.put((audio, media_active))
 
     def _run(self) -> None:
         try:
@@ -555,6 +582,9 @@ class LocalVoiceSession:
         if not self.groq_api_key and not self._load_whisper():
             return
 
+        has_silero = self._vad.available()
+        self._vad.reset()
+        self._log_voice("START", f"silero={has_silero} groq_stt={bool(self.groq_api_key)} model={self.groq_stt_model}")
         self._speaker.start()
         self._stt_thread = threading.Thread(target=self._stt_worker, daemon=True, name="airpilot-stt-worker")
         self._stt_thread.start()
@@ -571,19 +601,23 @@ class LocalVoiceSession:
             self._stream = open_resampled_input_stream(
                 device=self.input_device,
                 target_rate=self.sample_rate,
-                blocksize_target=768,
+                blocksize_target=512,
                 on_mono_16k=_on_mono_16k,
             )
         except Exception as exc:
             self.on_status(f"Mic start error: {exc}")
+            self._log_voice("MIC_ERR", str(exc))
             return
 
-        self.on_status("Listening (All Languages)...")
-        if self.speak_replies:
-            self._speaker.speak("Ready.")
+        # Stay silent visually at launch (no spoken "Ready." self-echo loop!)
+        self.on_status("Listening (Neural VAD)..." if has_silero else "Listening (All Languages)...")
 
         speaking = False
-        pre_roll: deque[np.ndarray] = deque(maxlen=8)  # preserve ~380ms syllable onset
+        speech_streak = 0
+        last_vad_prob = 0.0
+        speech_probs: list[float] = []
+        utterance_saw_media = False
+        pre_roll: deque[np.ndarray] = deque(maxlen=12)  # ~380ms onset preservation
         speech_chunks: list[np.ndarray] = []
         silence_start = 0.0
         noise_floor = min(0.003, max(0.0001, self.vad_threshold * 0.25))
@@ -594,28 +628,47 @@ class LocalVoiceSession:
             except queue.Empty:
                 continue
             chunk = np.frombuffer(raw, dtype=np.float32)
-            # Remove DC offset in chunk before RMS VAD check so fan bias doesn't mask quiet voice
             centered = chunk - float(np.mean(chunk)) if chunk.size else chunk
             rms = float(np.sqrt(np.mean(centered * centered))) if centered.size else 0.0
             now = time.monotonic()
+            manual_armed = now <= self._manual_listen_until
+            media_playing = self._speaker_mon.is_media_playing()
+
+            # Compute neural Silero VAD v6 speech probability (never leak RMS when buffering <512 samples)
+            if has_silero:
+                probs = self._vad.feed(centered)
+                if probs:
+                    last_vad_prob = max(probs)
+                vad_prob = last_vad_prob
+            else:
+                vad_prob = 1.0 if rms >= compute_adaptive_threshold(noise_floor, base_floor=max(0.002, self.vad_threshold * 0.7)) else 0.0
 
             if self._speaker.is_speaking:
-                barge_thresh = max(0.014, compute_adaptive_threshold(noise_floor, base_floor=0.0025) * 3.0)
-                if self.barge_in and rms >= barge_thresh:
-                    self._speaker.interrupt()
-                    speaking = True
-                    pre_roll.clear()
-                    speech_chunks = [chunk]
-                    silence_start = 0.0
-                    self.on_status("Hearing...")
-                    continue
+                barge_rms = max(0.024, compute_adaptive_threshold(noise_floor, base_floor=0.003) * 4.0)
+                if self.barge_in and rms >= barge_rms and vad_prob >= 0.78:
+                    speech_streak += 1
+                    if speech_streak >= 3:
+                        self._speaker.interrupt()
+                        self._log_voice("BARGE_IN", f"rms={rms:.4f} p={vad_prob:.2f}")
+                        speaking = True
+                        speech_streak = 0
+                        speech_probs = [vad_prob]
+                        utterance_saw_media = False
+                        speech_chunks = list(pre_roll) + [chunk]
+                        pre_roll.clear()
+                        silence_start = 0.0
+                        self.on_status("Hearing...")
+                        continue
+                else:
+                    speech_streak = 0
                 speaking = False
                 pre_roll.clear()
                 speech_chunks = []
                 silence_start = 0.0
                 continue
 
-            if not speaking and self._speaker.in_cooldown(0.25):
+            if not speaking and self._speaker.in_cooldown(0.45):
+                speech_streak = 0
                 pre_roll.clear()
                 speech_chunks = []
                 silence_start = 0.0
@@ -625,17 +678,29 @@ class LocalVoiceSession:
                 noise_floor = 0.96 * noise_floor + 0.04 * min(rms, 0.008)
                 pre_roll.append(chunk)
 
-            start_thresh = compute_adaptive_threshold(noise_floor, base_floor=max(0.0018, self.vad_threshold * 0.65))
-            keep_thresh = start_thresh * 0.55
+            min_energy = max(0.0014, self.vad_threshold * 0.5)
+            if has_silero:
+                is_voice_frame = (vad_prob >= (0.35 if speaking else 0.58)) and (rms >= min_energy)
+            else:
+                start_thresh = compute_adaptive_threshold(noise_floor, base_floor=max(0.002, self.vad_threshold * 0.7))
+                is_voice_frame = rms >= (start_thresh * 0.55 if speaking else start_thresh)
 
-            if rms >= (keep_thresh if speaking else start_thresh):
+            if is_voice_frame:
                 if not speaking:
-                    speaking = True
-                    speech_chunks = list(pre_roll)
-                    pre_roll.clear()
-                    self.on_status("Hearing...")
+                    speech_streak += 1
+                    if speech_streak >= (2 if manual_armed else 3):
+                        speaking = True
+                        speech_streak = 0
+                        speech_probs = [vad_prob]
+                        utterance_saw_media = media_playing and not manual_armed
+                        speech_chunks = list(pre_roll)
+                        pre_roll.clear()
+                        self.on_status("Hearing...")
                 else:
                     speech_chunks.append(chunk)
+                    speech_probs.append(vad_prob)
+                    if media_playing and not manual_armed:
+                        utterance_saw_media = True
                 silence_start = 0.0
             elif speaking:
                 speech_chunks.append(chunk)
@@ -643,14 +708,21 @@ class LocalVoiceSession:
                     silence_start = now
                 elif (now - silence_start) >= self.silence_seconds:
                     speaking = False
+                    speech_streak = 0
                     audio = np.concatenate(speech_chunks) if speech_chunks else np.zeros(0, dtype=np.float32)
+                    mean_p = sum(speech_probs) / max(1, len(speech_probs))
+                    speech_probs = []
                     speech_chunks = []
                     silence_start = 0.0
-                    if audio.size >= int(self.sample_rate * 0.22) and has_real_speech(audio, noise_floor):
+                    min_dur = int(self.sample_rate * 0.25)
+                    if audio.size >= min_dur and has_real_speech(audio, noise_floor) and (not has_silero or mean_p >= 0.42):
                         boosted = normalize_audio_for_stt(audio)
-                        self._enqueue_utterance(boosted)
+                        self._enqueue_utterance(boosted, media_active=utterance_saw_media and not manual_armed)
                     else:
-                        self.on_status("Listening (All Languages)...")
+                        self._log_voice("DROP_VAD", f"size={audio.size} mean_p={mean_p:.2f}")
+                        self.on_status("Listening (Neural VAD)..." if has_silero else "Listening (All Languages)...")
+            else:
+                speech_streak = 0
 
         if self._stream is not None:
             try:
@@ -701,15 +773,37 @@ class LocalVoiceSession:
                 kept.append(txt)
         return " ".join(kept).strip()
 
-    def _transcribe_and_dispatch(self, audio: np.ndarray) -> None:
+    def _transcribe_and_dispatch(self, audio: np.ndarray, media_active: bool = False) -> None:
         try:
             self.on_status("Understanding...")
             text = self._transcribe_audio(audio)
             if is_ignored_transcript(text) or self.is_self_echo(text):
-                self.on_status("Listening (All Languages)...")
+                self._log_voice("IGNORED", f"text={text!r}")
+                self.on_status("Listening (Neural VAD)...")
                 return
-            self.on_transcript("You", text)
+
+            woke = has_wake_word(text)
+            if woke:
+                stripped = strip_wake_word(text)
+                if stripped:
+                    text = stripped
             cmd = classify_voice_command(text)
+            manual_active = time.monotonic() <= self._manual_listen_until
+            self._manual_listen_until = 0.0
+
+            # Media-Guard: when YouTube/speakers are actively playing, ignore background video narration
+            # unless the user said 'AirPilot ...', issued 'stop'/'ruko', or pressed Ctrl+Shift+V.
+            if media_active and not woke and not manual_active and cmd != "stop":
+                self._log_voice("MEDIA_GUARD", f"ignored={text!r}")
+                now = time.monotonic()
+                if (now - self._last_media_hint_at) >= 7.0:
+                    self._last_media_hint_at = now
+                    self.on_transcript("AirPilot", "Media playing — say 'AirPilot ...' or press Ctrl+Shift+V")
+                self.on_status("Listening (Media-Guard)...")
+                return
+
+            self._log_voice("DISPATCH", f"media={media_active} woke={woke} manual={manual_active} text={text!r}")
+            self.on_transcript("You", text)
             if cmd == "stop":
                 self.on_stop_task()
                 self.speak("Stopped.")
@@ -721,6 +815,7 @@ class LocalVoiceSession:
                 self.speak("Resuming.")
             else:
                 self.on_dispatch_task(text)
-            self.on_status("Listening (All Languages)...")
+            self.on_status("Listening (Neural VAD)...")
         except Exception as exc:
+            self._log_voice("ERR", str(exc))
             self.on_status(f"Speech error: {exc}")

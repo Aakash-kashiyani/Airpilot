@@ -141,6 +141,13 @@ class LiveVoiceBridge:
         if self._local_voice is not None and self._local_voice.is_running:
             self._local_voice.speak(text)
 
+    def arm_manual_listen(self, duration_s: float = 6.0) -> None:
+        """Temporarily bypass Media-Guard for 1 forced utterance (Ctrl+Shift+V or Orb click while media plays)."""
+        if self._local_voice is not None and self._local_voice.is_running:
+            self._local_voice.arm_manual_listen(duration_s=duration_s)
+        else:
+            self.start()
+
     def send_text(self, text: str) -> None:
         if self._loop and self._text_queue and not self._stop_event.is_set():
             self._loop.call_soon_threadsafe(self._text_queue.put_nowait, text)

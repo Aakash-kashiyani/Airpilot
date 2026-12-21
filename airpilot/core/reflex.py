@@ -359,6 +359,7 @@ def match_fast_reflex(goal: str) -> AgentAction | None:
         (("zoom out", "chhota dekho"), ["ctrl", "-"], "Zooming out"),
         (("close window", "close this window", "band karo"), ["alt", "f4"], "Closing window"),
         (("find", "search page"), ["ctrl", "f"], "Opening Find"),
+        (("next video", "agla video"), ["shift", "n"], "Next video"),
     ]
     for phrases, keys, label in simple_hotkeys:
         if lean in phrases or text in phrases:
@@ -376,8 +377,11 @@ def match_fast_reflex(goal: str) -> AgentAction | None:
         (("press escape", "hit escape", "escape dabao", "cancel dialog"), "esc", "Pressed Escape"),
         (("volume up", "increase volume", "awaz badhao", "sound badhao"), "volume_up", "Volume up"),
         (("volume down", "decrease volume", "awaz kam karo", "sound kam karo"), "volume_down", "Volume down"),
-        (("mute", "mute audio", "unmute", "awaz band karo"), "volume_mute", "Toggled mute"),
-        (("play pause video", "pause video", "resume video", "video roko"), "media_play_pause", "Play/Pause"),
+        (("mute", "mute audio", "unmute", "awaz band karo", "mute karo"), "volume_mute", "Toggled mute"),
+        (("play pause video", "play video", "play the video", "pause video", "pause the video", "resume video", "video roko", "video chalao"), "media_play_pause", "Play/Pause"),
+        (("skip forward", "forward 10 seconds", "aage karo", "skip ahead"), "l", "Skipped forward"),
+        (("rewind", "go back 10 seconds", "back 10 seconds", "piche karo"), "j", "Rewound 10s"),
+        (("toggle captions", "subtitles", "captions on", "captions off"), "c", "Toggled captions"),
     ]
     for phrases, kname, label in single_keys:
         if lean in phrases or text in phrases:

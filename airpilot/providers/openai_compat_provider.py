@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import base64
+import io
 import re
 import time
 from typing import Any
 
 import httpx
+from PIL import Image
 
 from airpilot.core.config import ProviderConfig, SecretStore
 from airpilot.core.models import ActionType, AgentAction, ControlMode, FramePacket, UIElement
 from airpilot.providers.base import (
     ComputerUseProvider,
+    build_compact_vision_prompt,
     build_system_prompt,
     format_history,
     parse_action_text,
@@ -121,10 +124,12 @@ class OpenAICompatProvider(ComputerUseProvider):
     ) -> AgentAction:
         model = self.active_model(escalate=escalate)
         use_vision = self.supports_vision(model)
+        is_groq = "groq.com" in self.config.base_url.lower()
+        ui_subset = ui_elements[:14] if is_groq else ui_elements
         system_prompt = build_system_prompt(
             os_name,
             mode,
-            ui_elements,
+            ui_subset,
             custom_tools_desc,
             learned_hints=learned_hints,
             source_rect=frame.source_rect,
@@ -137,25 +142,48 @@ class OpenAICompatProvider(ComputerUseProvider):
         user_text = (
             f"GOAL: {goal}\n"
             f"ACTIVE: {frame.active_app} — {frame.active_title[:64]}\n"
-            f"RECENT:\n{format_history(history, max_items=6)}\n"
+            f"RECENT:\n{format_history(history, max_items=4 if is_groq else 6)}\n"
             "Return ONE valid JSON object (0..1000 coords)."
         )
 
-        b64 = base64.b64encode(frame.image_bytes).decode("ascii") if use_vision else ""
+        if use_vision:
+            img_bytes = frame.image_bytes
+            if is_groq and frame.frame_width > 1024:
+                # Groq free tier enforces 8,000 TPM; 1024px @ q72 cuts image tokens ~60% while staying UI-sharp.
+                try:
+                    with Image.open(io.BytesIO(frame.image_bytes)) as im:
+                        new_h = max(1, int(round(im.height * (1024.0 / im.width))))
+                        resized = im.convert("RGB").resize((1024, new_h), Image.Resampling.LANCZOS)
+                        buf = io.BytesIO()
+                        resized.save(buf, format="JPEG", quality=72, optimize=True)
+                        img_bytes = buf.getvalue()
+                except Exception:
+                    pass
+            b64 = base64.b64encode(img_bytes).decode("ascii")
+        else:
+            b64 = ""
 
         if is_ollama_url(self.config.base_url):
-            # Native Ollama /api/chat guarantees options.num_ctx=2048 so 2B models fit into 4GB VRAM!
-            msg: dict[str, Any] = {"role": "user", "content": user_text}
+            # Native Ollama /api/chat with compact 2048 ctx + clean prompt (prevents 4B VLM click/alt+tab loops!).
+            ollama_sys = (
+                build_compact_vision_prompt(os_name, mode, ui_elements, source_rect=frame.source_rect)
+                if use_vision
+                else (
+                    system_prompt
+                    + "\n\nNOTE: TEXT+UI-TREE ONLY (no image attached). "
+                    "Do NOT guess pixel coordinates. Use 'open_app', 'hotkey', 'key', 'type', 'ui_click', 'shell', or 'done'."
+                )
+            )
+            msg: dict[str, Any] = {"role": "user", "content": f"USER: {goal}\nACTIVE: {frame.active_app} — {frame.active_title[:64]}\nRECENT:\n{format_history(history, max_items=4)}"}
             if use_vision and b64:
                 msg["images"] = [b64]
-            # Calibrated airpilot-pilot already bakes the system prompt & examples inside its Modelfile
-            messages = [msg] if "airpilot-pilot" in model.lower() else [{"role": "system", "content": system_prompt}, msg]
+            messages = [{"role": "system", "content": ollama_sys}, msg]
             payload: dict[str, Any] = {
                 "model": model,
                 "stream": False,
                 "format": "json",
                 "keep_alive": "30m",
-                "options": {"num_ctx": 2048, "num_predict": 110, "temperature": self.config.temperature},
+                "options": {"num_ctx": 2048, "num_predict": 110, "temperature": 0.0},
                 "messages": messages,
             }
             resp = self._http.post(self._ollama_chat_endpoint(), headers=self._headers(), json=payload)
@@ -215,7 +243,7 @@ class OpenAICompatProvider(ComputerUseProvider):
         payload = {
             "model": model,
             "temperature": self.config.temperature,
-            "max_tokens": min(700, self.config.max_tokens),
+            "max_tokens": min(240 if is_groq else 700, self.config.max_tokens),
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},

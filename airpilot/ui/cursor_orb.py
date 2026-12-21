@@ -54,7 +54,7 @@ class CursorOrb(QWidget):
         self._caption_timer.timeout.connect(self._clear_caption)
 
         self._position_top_center()
-        self.setToolTip("AirPilot • Click orb: voice • Double-click: type/UI • Right-click: menu")
+        self.setToolTip("AirPilot • Click: voice • Ctrl+Shift+V: speak over media • Double-click: bar • Right-click: menu")
 
     def _position_top_center(self) -> None:
         screen = QApplication.primaryScreen()

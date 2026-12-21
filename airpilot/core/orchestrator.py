@@ -192,6 +192,7 @@ class Orchestrator:
                 self.config.hotkeys.toggle_bar: lambda: self.on_toggle_bar(),
                 self.config.hotkeys.emergency_stop: self._handle_emergency_esc,
                 self.config.hotkeys.pause_resume: lambda: self.toggle_pause(),
+                self.config.hotkeys.push_to_talk: lambda: self.live_voice.arm_manual_listen(7.0),
                 self.config.hotkeys.pick_region: lambda: self.on_pick_region(),
             }
             self._hotkey_listener = keyboard.GlobalHotKeys(mapping)
@@ -384,6 +385,7 @@ class Orchestrator:
         used_provider = ""
         used_model = ""
         mode = ControlMode(self.config.safety.mode)
+        self._active_goal_low = goal.lower()
         self._launched_apps_in_task.clear()
 
         self._set_state(AgentState.THINKING, f"Working on: {goal[:60]}")
@@ -439,6 +441,7 @@ class Orchestrator:
 
         hints = self.memory.relevant_hints(goal)
         recent_click_pts: list[tuple[int, int]] = []
+        recent_alt_tabs = 0
         last_mutating_action: ActionType | None = None
         last_mutating_win: tuple[str, str] | None = None
 
@@ -560,7 +563,16 @@ class Orchestrator:
                 ):
                     recorded.append(action)
 
-            # Anti-loop breaker: stop cleanly if model clicks the exact same spot repeatedly
+            # Anti-loop breaker: stop cleanly if model clicks same spot repeatedly OR flip-flops alt+tab
+            if action.action == ActionType.HOTKEY and tuple(k.lower().strip() for k in action.keys) == ("alt", "tab"):
+                recent_alt_tabs += 1
+                if recent_alt_tabs >= 2:
+                    self.on_caption("Stopped window-switching loop — tell me which app to focus.")
+                    self._set_state(AgentState.IDLE, "Stopped loop")
+                    return
+            else:
+                recent_alt_tabs = 0
+
             if action.action in {ActionType.CLICK, ActionType.DOUBLE_CLICK} and note.startswith("click @"):
                 pt = frame.map_to_screen(action.x, action.y, action.pixel_coords)
                 if pt is not None:
@@ -715,6 +727,11 @@ class Orchestrator:
                 if pt is not None:
                     self._smooth_move_with_overlay(pt[0], pt[1], action.label or "Scrolling", action.color)
                 dy = action.scroll_dy if (action.scroll_dy or action.scroll_dx) else -4
+                g_low = getattr(self, "_active_goal_low", "")
+                if any(w in g_low for w in ("scroll down", "down", "neeche", "niche", "bajar", "descendre")) and dy > 0:
+                    dy = -abs(dy)
+                elif any(w in g_low for w in ("scroll up", "upar", "subir", "monter")) and dy < 0:
+                    dy = abs(dy)
                 self.driver.scroll(None, None, action.scroll_dx, dy)
                 return "ok", f"scroll dx={action.scroll_dx} dy={dy}"
 

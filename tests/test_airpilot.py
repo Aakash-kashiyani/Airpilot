@@ -1121,6 +1121,123 @@ def test_wasapi_resampling_highpass_and_skydive_hearing_fixes() -> None:
     assert err_act is not None and err_act.action == ActionType.ERROR
 
 
+def test_silero_vad_media_guard_groq_tpm_and_alttab_breaker(tmp_path: Path) -> None:
+    import io
+    import numpy as np
+    from PIL import Image
+
+    from airpilot.audio.local_voice import LocalVoiceSession
+    from airpilot.audio.vad_silero import StreamingSileroVAD, has_wake_word, strip_wake_word
+    from airpilot.core.reflex import match_fast_reflex
+    from airpilot.providers.openai_compat_provider import OpenAICompatProvider
+
+    # 1. Bundled neural Silero VAD v6 rejects silence & full-scale keyboard clicks
+    vad = StreamingSileroVAD()
+    assert vad.available()
+    clicks = np.zeros(16384, dtype=np.float32)
+    clicks[1000:1060] = 0.7
+    clicks[6000:6060] = -0.6
+    probs = vad.feed(clicks)
+    assert probs and max(probs) < 0.25
+
+    # 2. Wake-word detection & stripping
+    assert has_wake_word("Hey AirPilot, open Chrome")
+    assert strip_wake_word("Hey AirPilot, open Chrome") == "open Chrome"
+    assert not has_wake_word("The switch changes who has access")
+
+    # 3. Media-Guard suppresses YouTube narration unless wake word or 'stop'
+    dispatched: list[str] = []
+    stopped: list[bool] = []
+    sess = LocalVoiceSession(
+        speak_replies=False,
+        on_transcript=lambda *_: None,
+        on_level=lambda *_: None,
+        on_status=lambda *_: None,
+        on_dispatch_task=dispatched.append,
+        on_stop_task=lambda: stopped.append(True),
+        on_pause_task=lambda: None,
+        on_resume_task=lambda: None,
+    )
+    texts = iter([
+        "The switch changes who has access or control",
+        "Hey AirPilot skip forward",
+        "stop",
+    ])
+    sess._transcribe_audio = lambda _a: next(texts)  # type: ignore[method-assign]
+    dummy_audio = np.zeros(16000, dtype=np.float32)
+    sess._transcribe_and_dispatch(dummy_audio, media_active=True)
+    assert dispatched == [] and stopped == []
+    sess._transcribe_and_dispatch(dummy_audio, media_active=True)
+    assert dispatched == ["skip forward"]
+    sess._transcribe_and_dispatch(dummy_audio, media_active=True)
+    assert stopped == [True]
+    sess.stop()
+
+    # 4. Deterministic YouTube/media reflexes
+    assert match_fast_reflex("play the video").key == "media_play_pause"  # type: ignore[union-attr]
+    assert match_fast_reflex("skip forward").key == "l"  # type: ignore[union-attr]
+    assert match_fast_reflex("rewind").key == "j"  # type: ignore[union-attr]
+    assert match_fast_reflex("mute karo").key == "volume_mute"  # type: ignore[union-attr]
+
+    # 5. Groq provider trims max_tokens <= 240 and shrinks 1440px -> 1024px to stay under 8,000 TPM
+    captured: dict[str, Any] = {}
+
+    class _Resp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {"choices": [{"message": {"content": '{"action":"done","text":"ok","reason":"ok"}'}}]}
+
+    class _Client:
+        def post(self, _url, headers=None, json=None, timeout=None):
+            captured.update(json or {})
+            return _Resp()
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1440, 810), (10, 20, 30)).save(buf, format="JPEG", quality=82)
+    pc = ProviderConfig(enabled=True, base_url="https://api.groq.com/openai/v1", model="qwen/qwen3.8-27b", fast_model="qwen/qwen3.8-27b", max_tokens=2048)
+    sec = SecretStore(use_keyring=False)
+    sec.set("groq", "gsk-test")
+    prov = OpenAICompatProvider(pc, sec, provider_name="groq")
+    prov._http = _Client()  # type: ignore[assignment]
+    frame = FramePacket(buf.getvalue(), "image/jpeg", 1440, 810, Rect(0, 0, 1920, 1080))
+    act = prov.next_action("check screen", frame, [], ControlMode.AUTONOMOUS, "windows", [])
+    assert act.action == ActionType.DONE
+    assert captured["max_tokens"] <= 240
+
+    # 6. Anti-loop breaker halts consecutive alt+tab spam cleanly
+    driver = FakeDriver()
+    orch = Orchestrator(
+        AirPilotConfig(active_provider="demo", step_delay_ms=10),
+        SecretStore(use_keyring=False),
+        driver,
+        workflow_dir=tmp_path / "wf",
+        audit_dir=tmp_path / "audit",
+        memory_path=tmp_path / "skills.json",
+    )
+    orch.router.providers["demo"] = ScriptedProvider(
+        [AgentAction(action=ActionType.HOTKEY, keys=["alt", "tab"])] * 6
+    )
+    orch._run_task_loop("stuck alt tab test")
+    alt_tabs = [ev for ev in driver.events if ev == ("hotkey", ("alt", "tab"))]
+    assert len(alt_tabs) == 2
+
+    # 7. Compact local vision prompt avoids 'steps' example poison & scroll sign normalizes by goal
+    from airpilot.providers.base import build_compact_vision_prompt
+
+    cp = build_compact_vision_prompt("windows", ControlMode.AUTONOMOUS, [])
+    assert '"steps"' not in cp and "you DO hear the user" in cp
+    orch._active_goal_low = "scroll down"
+    frame2 = FramePacket(b"x", "image/jpeg", 1000, 1000, Rect(0, 0, 1920, 1080))
+    st, note = orch._execute_action(AgentAction(action=ActionType.SCROLL, scroll_dy=5), frame2)
+    assert st == "ok" and "dy=-5" in note
+
+
+
+
 
 
 

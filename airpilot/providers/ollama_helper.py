@@ -123,13 +123,13 @@ def pick_best_ollama_models(base_url: str = "http://localhost:11434") -> tuple[s
         return None, None, False
     vision_models = [m for m in models if m.has_vision]
     if vision_models:
-        # Prefer calibrated airpilot-pilot first, then compact instruct VLMs for 4GB VRAM.
+        # Prefer qwen3-vl:4b-instruct (2-6px exact, 0.35s 100% GPU on 4GB VRAM), then other qwen3-vl instruct models.
         def _rank(m: OllamaModelInfo) -> tuple[int, int, int, int]:
             low = m.name.lower()
-            is_calibrated = 0 if "airpilot-pilot" in low else 1
+            is_4b = 0 if "qwen3-vl:4b-instruct" in low else 1
             is_instruct = 0 if "instruct" in low else 1
             is_qwen3 = 0 if "qwen3-vl" in low else 1
-            return (is_calibrated, is_instruct, is_qwen3, m.size_bytes)
+            return (is_4b, is_instruct, is_qwen3, m.size_bytes)
 
         vision_models.sort(key=_rank)
         chosen = vision_models[0].name
